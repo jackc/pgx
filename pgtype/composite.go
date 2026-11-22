@@ -338,11 +338,23 @@ func (cfs *CompositeBinaryScanner) FieldCount() int {
 // a slice, so indexing past its end would panic. A source with more fields than
 // the destination is a mismatch that must be reported as an error.
 func compositeFieldTarget(targetScanner CompositeIndexScanner, i int) (any, error) {
-	if cf, ok := targetScanner.(CompositeFields); ok && i >= len(cf) {
+	var cf CompositeFields
+	switch target := targetScanner.(type) {
+	case CompositeFields:
+		cf = target
+	case *CompositeFields:
+		if target != nil {
+			cf = *target
+		}
+	default:
+		return targetScanner.ScanIndex(i), nil
+	}
+
+	if i >= len(cf) {
 		return nil, fmt.Errorf("cannot scan composite field %d into CompositeFields of length %d", i, len(cf))
 	}
 
-	return targetScanner.ScanIndex(i), nil
+	return cf[i], nil
 }
 
 // Bytes returns the bytes of the field most recently read by Scan().

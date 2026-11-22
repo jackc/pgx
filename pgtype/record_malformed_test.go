@@ -74,27 +74,6 @@ func TestRecordBinaryDecodeFieldCountUnderstated(t *testing.T) {
 	}
 }
 
-// Scanning a row with more fields than the destination CompositeFields has
-// slots indexed past the end of the slice and panicked. This needs no malformed
-// input — "select row('foo'::text, 42::int4)" into a one-element
-// CompositeFields is enough.
-func TestRecordScanUndersizedCompositeFieldsReturnsError(t *testing.T) {
-	m := pgtype.NewMap()
-
-	src := append(append([]byte{0x00, 0x00, 0x00, 0x02}, int4Field(1)...), int4Field(2)...)
-
-	var a int32
-	dst := pgtype.CompositeFields{&a}
-
-	plan := m.PlanScan(pgtype.RecordOID, pgtype.BinaryFormatCode, dst)
-	// A panic here (pre-fix) fails the test.
-	if err := plan.Scan(src, dst); err == nil {
-		t.Error("Scan into undersized CompositeFields = nil error, want an error")
-	}
-}
-
-// The composite codec reaches the same destination indexing through its own
-// scan plan.
 func TestCompositeScanUndersizedCompositeFieldsReturnsError(t *testing.T) {
 	m := pgtype.NewMap()
 	int4Type, ok := m.TypeForOID(pgtype.Int4OID)
@@ -114,44 +93,34 @@ func TestCompositeScanUndersizedCompositeFieldsReturnsError(t *testing.T) {
 
 	src := append(append([]byte{0x00, 0x00, 0x00, 0x02}, int4Field(1)...), int4Field(2)...)
 
-	var a int32
-	dst := pgtype.CompositeFields{&a}
+	for _, tt := range []struct {
+		name   string
+		oid    uint32
+		format int16
+		src    []byte
+	}{
+		{"record binary", pgtype.RecordOID, pgtype.BinaryFormatCode, src},
+		{"composite binary", compositeOID, pgtype.BinaryFormatCode, src},
+		{"composite text", compositeOID, pgtype.TextFormatCode, []byte("(1,2)")},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var a int32
+			dst := pgtype.CompositeFields{&a}
+			for _, target := range []any{dst, &dst} {
+				if err := m.Scan(tt.oid, tt.format, tt.src, target); err == nil {
+					t.Errorf("Scan into undersized %T succeeded, want error", target)
+				}
+			}
 
-	plan := m.PlanScan(compositeOID, pgtype.BinaryFormatCode, dst)
-	// A panic here (pre-fix) fails the test.
-	if err := plan.Scan(src, dst); err == nil {
-		t.Error("Scan into undersized CompositeFields = nil error, want an error")
-	}
-}
-
-// The text format scan plan (used by QueryExecModeSimpleProtocol) must report
-// the same mismatch instead of indexing past the end of CompositeFields.
-func TestCompositeTextScanUndersizedCompositeFieldsReturnsError(t *testing.T) {
-	m := pgtype.NewMap()
-	int4Type, ok := m.TypeForOID(pgtype.Int4OID)
-	if !ok {
-		t.Fatal("no type registered for int4 OID")
-	}
-
-	const compositeOID = 100_000
-	m.RegisterType(&pgtype.Type{
-		Name: "test_composite",
-		OID:  compositeOID,
-		Codec: &pgtype.CompositeCodec{
-			Fields: []pgtype.CompositeCodecField{
-				{Name: "a", Type: int4Type},
-				{Name: "b", Type: int4Type},
-			},
-		},
-	})
-
-	var a int32
-	dst := pgtype.CompositeFields{&a}
-
-	plan := m.PlanScan(compositeOID, pgtype.TextFormatCode, dst)
-	// A panic here (pre-fix) fails the test.
-	if err := plan.Scan([]byte("(1,2)"), dst); err == nil {
-		t.Error("Scan into undersized CompositeFields = nil error, want an error")
+			var b int32
+			dst = append(dst, &b)
+			if err := m.Scan(tt.oid, tt.format, tt.src, &dst); err != nil {
+				t.Fatal(err)
+			}
+			if a != 1 || b != 2 {
+				t.Errorf("scanned (%d, %d), want (1, 2)", a, b)
+			}
+		})
 	}
 }
 
