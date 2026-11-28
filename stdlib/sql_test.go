@@ -1360,6 +1360,58 @@ func TestRandomizeHostOrderFuncPreservesMissingPgpassEntry(t *testing.T) {
 	}
 }
 
+// TestRandomizeHostOrderFuncPreservesPromotedHostsEmptyPassword covers the #2708 fifth-round
+// review: when the primary has a .pgpass entry and a fallback with only Host and Port (no
+// password of its own) is promoted, Config.Password must become that host's empty effective
+// password instead of keeping the old primary's .pgpass entry.
+func TestRandomizeHostOrderFuncPreservesPromotedHostsEmptyPassword(t *testing.T) {
+	clearPgEnvvars(t)
+
+	tfName := filepath.Join(t.TempDir(), "pgpass")
+	err := os.WriteFile(tfName, []byte("host1:5432:db:user:secret1\n"), 0o600)
+	require.NoError(t, err)
+
+	// Escape backslashes in the path for the keyword/value parser: on Windows the
+	// temp path contains them and each would otherwise escape the next character.
+	config, err := pgx.ParseConfig(fmt.Sprintf("host=host1,host2 dbname=db user=user sslmode=disable passfile=%s", strings.ReplaceAll(tfName, "\\", "\\\\")))
+	require.NoError(t, err)
+	require.Equal(t, "secret1", config.Password)
+	// A caller-appended fallback with only Host and Port: no password of its own, so its
+	// effective password is empty.
+	config.Fallbacks = append(config.Fallbacks, &pgconn.FallbackConfig{Host: "host3", Port: 5432})
+
+	passwordByHost := map[string]string{
+		"host1": "secret1",
+		"host2": "",
+		"host3": "",
+	}
+
+	sawHost1Primary := false
+	sawHost2Primary := false
+	sawHost3Primary := false
+	for range 100 {
+		connCopy := *config
+		require.NoError(t, stdlib.RandomizeHostOrderFunc(context.Background(), &connCopy))
+
+		assert.Equal(t, passwordByHost[connCopy.Host], connCopy.Password, "primary %s must keep its own effective password", connCopy.Host)
+		for _, f := range connCopy.Fallbacks {
+			assert.Equal(t, passwordByHost[f.Host], f.Password, "fallback %s must keep its own effective password", f.Host)
+		}
+
+		switch connCopy.Host {
+		case "host1":
+			sawHost1Primary = true
+		case "host2":
+			sawHost2Primary = true
+		case "host3":
+			sawHost3Primary = true
+		}
+	}
+	require.True(t, sawHost1Primary, "host1 was never primary")
+	require.True(t, sawHost2Primary, "host2 was never primary")
+	require.True(t, sawHost3Primary, "host3 was never primary")
+}
+
 // TestRandomizeHostOrderFuncPreservesSharedPasswordRefresh covers the #2708 follow-up: a shared password
 // (from the connection string) must not be pinned onto the demoted primary when hosts are reordered, so a
 // credential refresh after randomization still applies to it.
@@ -1512,6 +1564,73 @@ func TestRandomizeHostOrderFuncPreservesSharedPasswordOnPromotion(t *testing.T) 
 			assert.Equal(t, "fallback-explicit", f.Password)
 		case "other.example.com":
 			assert.Equal(t, "", f.Password)
+		default:
+			require.Failf(t, "unexpected fallback host in original config", "%s", f.Host)
+		}
+	}
+}
+
+// TestRandomizeHostOrderFuncPreservesEmptyPasswordsOnPromotion covers the #2708 fifth-round
+// review: with no shared password or readable passfile, a caller can set FallbackConfig.Password
+// for just one host. When that host becomes primary, the other hosts must keep their empty
+// effective password instead of inheriting the promoted host's credential. It sits alongside
+// TestRandomizeHostOrderFuncPreservesSharedPasswordOnPromotion, which covers the same shuffle
+// with a nonempty shared password.
+func TestRandomizeHostOrderFuncPreservesEmptyPasswordsOnPromotion(t *testing.T) {
+	clearPgEnvvars(t)
+
+	config, err := pgx.ParseConfig("host=primary.example.com,fallback.example.com,other.example.com user=app sslmode=disable")
+	require.NoError(t, err)
+	// The fallback host has its own password; the other hosts have none.
+	for _, f := range config.Fallbacks {
+		if f.Host == "fallback.example.com" {
+			f.Password = "fallback-explicit"
+		}
+	}
+
+	sawFallbackPrimary := false
+	for range 100 {
+		connCopy := *config
+		require.NoError(t, stdlib.RandomizeHostOrderFunc(context.Background(), &connCopy))
+
+		switch connCopy.Host {
+		case "primary.example.com", "other.example.com":
+			// A host without its own password is the primary, so the config password stays empty
+			// and the inheriting hosts keep an empty password.
+			assert.Equal(t, "", connCopy.Password)
+			for _, f := range connCopy.Fallbacks {
+				switch f.Host {
+				case "fallback.example.com":
+					assert.Equal(t, "fallback-explicit", f.Password)
+				default:
+					assert.Equal(t, "", f.Password, "host %s must keep inheriting Config.Password", f.Host)
+					assert.False(t, f.PasswordFromPassfile())
+				}
+			}
+		case "fallback.example.com":
+			sawFallbackPrimary = true
+			assert.Equal(t, "fallback-explicit", connCopy.Password)
+			// The hosts without their own password were pinned to the empty password when
+			// Config.Password was overwritten, so they do not inherit the new primary's password.
+			for _, f := range connCopy.Fallbacks {
+				assert.Equal(t, "", f.Password, "host %s must keep an empty password", f.Host)
+				assert.True(t, f.PasswordFromPassfile(), "host %s must be marked as resolved to an empty password", f.Host)
+			}
+		default:
+			require.Failf(t, "unexpected primary host", "%s", connCopy.Host)
+		}
+	}
+	require.True(t, sawFallbackPrimary, "fallback.example.com was never primary")
+
+	// Pinning must not leak into the original config: the fallback structs are shared with the shallow
+	// copies, so only clones may be mutated.
+	for _, f := range config.Fallbacks {
+		switch f.Host {
+		case "fallback.example.com":
+			assert.Equal(t, "fallback-explicit", f.Password)
+		case "other.example.com":
+			assert.Equal(t, "", f.Password)
+			assert.False(t, f.PasswordFromPassfile())
 		default:
 			require.Failf(t, "unexpected fallback host in original config", "%s", f.Host)
 		}

@@ -236,6 +236,33 @@ func TestBuildConnectOneConfigsPasswordInheritance(t *testing.T) {
 		assert.Equal(t, "", configs[1].password)
 	})
 
+	t.Run("unmatched hosts inherit refreshed password when pgpass has only unrelated entries", func(t *testing.T) {
+		t.Parallel()
+
+		tfName := filepath.Join(t.TempDir(), "pgpass")
+		err := os.WriteFile(tfName, []byte("other.example.com:5432:app:app:someone-elses-password\n"), 0o600)
+		require.NoError(t, err)
+
+		// The .pgpass file is readable but has no entry for either host. A missing match is not a
+		// host-specific credential: neither host is marked as passfile-derived, so a password
+		// refreshed after parsing (e.g. in BeforeConnect) still reaches both of them — the same
+		// as when the file is absent.
+		// Escape backslashes in the path for the keyword/value parser: on Windows the
+		// temp path contains them and each would otherwise escape the next character.
+		config, err := ParseConfig(fmt.Sprintf("host=primary.example.com,fallback.example.com dbname=app user=app sslmode=disable passfile=%s", strings.ReplaceAll(tfName, "\\", "\\\\")))
+		require.NoError(t, err)
+		require.False(t, config.passwordFromPassfile)
+		require.False(t, config.Fallbacks[0].passwordFromPassfile)
+		config.Password = "refreshed-password"
+		config.LookupFunc = resolveLocalhost
+
+		configs, errs := buildConnectOneConfigs(context.Background(), config)
+		require.Empty(t, errs)
+		require.Len(t, configs, 2)
+		assert.Equal(t, "refreshed-password", configs[0].password)
+		assert.Equal(t, "refreshed-password", configs[1].password)
+	})
+
 	t.Run("pgpass entry on prefer plaintext fallback follows refresh", func(t *testing.T) {
 		t.Parallel()
 

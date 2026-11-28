@@ -230,11 +230,12 @@ type FallbackConfig struct {
 	// different entry for this host. A password explicitly set here is always used.
 	Password string
 
-	// passwordFromPassfile is true when Password was resolved from a .pgpass entry for this host by ParseConfig.
-	// In that case Password is authoritative for this host, even when empty: a missing entry means this host has
-	// no password, and it must not inherit Config.Password, which may hold another host's .pgpass entry. When
-	// false, an empty Password means the password is inherited from Config.Password as it stands at connect time,
-	// so a password set in the connection string or refreshed after parsing (e.g. in BeforeConnect) applies.
+	// passwordFromPassfile is true when Password was resolved from a .pgpass entry for this host by ParseConfig,
+	// or pinned as this host's own password by WithPinnedPassword when hosts were reordered. In that case
+	// Password is authoritative for this host, even when empty: a missing entry means this host has no password,
+	// and it must not inherit Config.Password, which may hold another host's .pgpass entry. When false, an empty
+	// Password means the password is inherited from Config.Password as it stands at connect time, so a password
+	// set in the connection string or refreshed after parsing (e.g. in BeforeConnect) applies.
 	passwordFromPassfile bool
 }
 
@@ -243,6 +244,15 @@ type FallbackConfig struct {
 // password is inherited from Config.Password at connect time.
 func (f *FallbackConfig) PasswordFromPassfile() bool {
 	return f.passwordFromPassfile
+}
+
+// WithPinnedPassword returns a copy of f whose Password is pinned as this host's own password: it is used at
+// connect time even when empty, instead of inheriting Config.Password. It is used when hosts are reordered, so
+// a host that had no password keeps having none once another host's password becomes Config.Password.
+func (f *FallbackConfig) WithPinnedPassword() *FallbackConfig {
+	clone := *f
+	clone.passwordFromPassfile = true
+	return &clone
 }
 
 // PrimaryFallback returns the primary host as a FallbackConfig, including whether its password was resolved from a
@@ -411,6 +421,26 @@ func NetworkAddress(host string, port uint16) (network, address string) {
 //   - servicefile.
 //     libpq only reads servicefile from the PGSERVICEFILE environment variable. ParseConfig accepts servicefile as a
 //     part of the connection string.
+//
+// findPassfilePassword returns the password from the first .pgpass entry matching host, port,
+// database and username, and whether such an entry exists. It mirrors pgpassfile.FindPassword's
+// matching (including "*" wildcards), but FindPassword alone cannot tell a missing entry from
+// an entry with an empty password, and only a matching entry is a host-specific credential: a
+// host with no entry must keep inheriting Config.Password, so a password set after parsing
+// (e.g. in BeforeConnect) still reaches it.
+func findPassfilePassword(passfile *pgpassfile.Passfile, host string, port int, database, username string) (string, bool) {
+	portStr := strconv.Itoa(port)
+	for _, e := range passfile.Entries {
+		if (e.Hostname == "*" || e.Hostname == host) &&
+			(e.Port == "*" || e.Port == portStr) &&
+			(e.Database == "*" || e.Database == database) &&
+			(e.Username == "*" || e.Username == username) {
+			return e.Password, true
+		}
+	}
+	return "", false
+}
+
 func ParseConfig(connString string) (*Config, error) {
 	var parseConfigOptions ParseConfigOptions
 	return ParseConfigWithOptions(connString, parseConfigOptions)
@@ -691,10 +721,11 @@ func ParseConfigWithOptions(connString string, options ParseConfigOptions) (*Con
 	// Resolve the password for each host. A password from the connection string is not copied to the fallbacks:
 	// each host inherits Config.Password at connect time, so a password refreshed after parsing applies to every
 	// host. Otherwise the .pgpass file is consulted separately for each host, as libpq does, so different hosts
-	// may have different passwords. A host the .pgpass file has no entry for keeps the empty password it was
-	// resolved to, rather than inheriting Config.Password, which holds the first host's entry. A fallback for
-	// the same host and port as the primary is the primary host itself, so no entry is resolved for it: it
-	// inherits Config.Password instead.
+	// may have different passwords. Only a matching entry is a host-specific credential: a host the .pgpass
+	// file has no entry for is not marked as passfile-derived, so it keeps inheriting Config.Password —
+	// including a password refreshed after parsing — and only stays empty when Config.Password itself holds
+	// another host's .pgpass entry. A fallback for the same host and port as the primary is the primary host
+	// itself, so no entry is resolved for it: it inherits Config.Password instead.
 	if config.Password == "" {
 		passfile, err := pgpassfile.ReadPassfile(settings["passfile"])
 		if err == nil {
@@ -712,11 +743,18 @@ func ParseConfigWithOptions(connString string, options ParseConfigOptions) (*Con
 				if network, _ := NetworkAddress(fb.Host, fb.Port); network == "unix" {
 					host = "localhost"
 				}
-				fb.Password = passfile.FindPassword(host, strconv.Itoa(int(fb.Port)), config.Database, config.User)
-				fb.passwordFromPassfile = true
+				if password, ok := findPassfilePassword(passfile, host, int(fb.Port), config.Database, config.User); ok {
+					fb.Password = password
+					fb.passwordFromPassfile = true
+				}
 			}
-			config.Password = fallbacks[0].Password
-			config.passwordFromPassfile = true
+			// The primary host's entry becomes the config password only when the primary host
+			// actually matched an entry. Otherwise Config.Password stays empty, so a password set
+			// after parsing still reaches every host, as when the file is absent.
+			if fallbacks[0].passwordFromPassfile {
+				config.Password = fallbacks[0].Password
+				config.passwordFromPassfile = true
+			}
 		}
 	}
 

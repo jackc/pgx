@@ -211,28 +211,21 @@ func RandomizeHostOrderFunc(ctx context.Context, connConfig *pgx.ConnConfig) err
 	connConfig.Port = newPrimary.Port
 	connConfig.TLSConfig = newPrimary.TLSConfig
 	// Only a host with its own password becomes the config password. A host that inherits Config.Password
-	// leaves it unchanged, so the shared password is not clobbered with an empty value.
-	// A fallback for the same host and port as the current primary is the primary host itself, so a .pgpass
-	// entry resolved for it at parse time must not overwrite the password as it stands now (e.g. after a
-	// refresh): the current Config.Password already is that host's password. An explicitly set password on
-	// such a fallback is not from the passfile, so it still becomes the primary password.
-	if newPrimary.Password != "" || newPrimary.PasswordFromPassfile() {
+	// leaves it unchanged, so the shared password is not clobbered with an empty value — unless
+	// Config.Password is the old primary's .pgpass entry rather than a shared password: then a host
+	// without its own password has an empty effective password, and leaving the old entry in place
+	// would send the old primary's credential to the new primary. A fallback for the same host and
+	// port as the current primary is the primary host itself, so it keeps following Config.Password
+	// and never takes this branch.
+	promotedHostHasNoPassword := newPrimary.Password == "" && !newPrimary.PasswordFromPassfile() &&
+		(newPrimary.Host != oldHost || newPrimary.Port != oldPort) && demotedPrimary.PasswordFromPassfile()
+	if newPrimary.Password != "" || newPrimary.PasswordFromPassfile() || promotedHostHasNoPassword {
+		// A fallback for the same host and port as the current primary is the primary host itself, so a
+		// .pgpass entry resolved for it at parse time must not overwrite the password as it stands now
+		// (e.g. after a refresh): the current Config.Password already is that host's password. An
+		// explicitly set password on such a fallback is not from the passfile, so it still becomes the
+		// primary password.
 		if newPrimary.Host != oldHost || newPrimary.Port != oldPort || !newPrimary.PasswordFromPassfile() {
-			// The new primary brings its own password, so the shared password the other hosts inherit
-			// would be lost when Config.Password is overwritten. Pin it onto the hosts that inherit it,
-			// leaving a host with its own password alone, and a fallback for the same host as the new
-			// primary alone: the latter follows the new primary password. Clone before mutating: the
-			// fallback structs are shared with the caller's config, so mutating them in place would leak
-			// the pinned password into later connections.
-			if sharedPassword != "" {
-				for i, fb := range newFallbacks[:len(newFallbacks)-1] {
-					if fb.Password == "" && !fb.PasswordFromPassfile() && (fb.Host != newPrimary.Host || fb.Port != newPrimary.Port) {
-						pinned := *fb
-						pinned.Password = sharedPassword
-						newFallbacks[i] = &pinned
-					}
-				}
-			}
 			// A fallback for the old primary's own host (its sslmode=prefer plaintext retry) holds no
 			// password of its own: passwordFor resolves it through Config.Password because it shares
 			// the primary host. Once a different host's password overwrites Config.Password, that
@@ -240,13 +233,34 @@ func RandomizeHostOrderFunc(ctx context.Context, connConfig *pgx.ConnConfig) err
 			// primary's .pgpass entry is missing — so preserve the old primary's password on the
 			// retry. The demoted primary itself is not pinned: it carries its own .pgpass entry, or
 			// keeps inheriting a shared password so a later refresh still applies to it. Clone
-			// before mutating, as above.
+			// before mutating: the fallback structs are shared with the caller's config, so mutating
+			// them in place would leak the pinned password into later connections. This runs first:
+			// a retry pinned to the old password no longer has an empty password, so the pinning
+			// below leaves it alone.
 			if oldPassword := connConfig.Password; oldPassword != "" {
 				for i, fb := range newFallbacks[:len(newFallbacks)-1] {
 					if fb != demotedPrimary && fb.Host == oldHost && fb.Port == oldPort && fb.Password == "" && !fb.PasswordFromPassfile() {
 						preserved := *fb
 						preserved.Password = oldPassword
 						newFallbacks[i] = &preserved
+					}
+				}
+			}
+			// The new primary brings its own password, so the shared password the other hosts inherit
+			// would be lost when Config.Password is overwritten. Pin it onto the hosts that inherit it,
+			// leaving a host with its own password alone, and a fallback for the same host as the new
+			// primary alone: the latter follows the new primary password. When there is no shared
+			// password the inheriting hosts had an empty effective password, so pin the empty password
+			// instead: otherwise they would inherit the promoted host's credential on failover.
+			// Clone before mutating, as above.
+			for i, fb := range newFallbacks[:len(newFallbacks)-1] {
+				if fb.Password == "" && !fb.PasswordFromPassfile() && (fb.Host != newPrimary.Host || fb.Port != newPrimary.Port) {
+					if sharedPassword != "" {
+						pinned := *fb
+						pinned.Password = sharedPassword
+						newFallbacks[i] = &pinned
+					} else {
+						newFallbacks[i] = fb.WithPinnedPassword()
 					}
 				}
 			}
