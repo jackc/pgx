@@ -1683,21 +1683,34 @@ func (plan *wrapStringEncodePlan) Encode(value any, buf []byte) (newBuf []byte, 
 }
 
 type wrapTimeEncodePlan struct {
-	next EncodePlan
+	next timeEncodePlan
 }
-
-func (plan *wrapTimeEncodePlan) SetNext(next EncodePlan) { plan.next = next }
 
 // timeEncodePlan is an EncodePlan that can encode a time.Time without a timeWrapper.
 type timeEncodePlan interface {
-	encodeTime(t time.Time, buf []byte) []byte
+	encodeTime(t time.Time, buf []byte) ([]byte, error)
+}
+
+// timeWrapperEncodePlan encodes a time.Time as a timeWrapper with an EncodePlan
+// that does not implement timeEncodePlan.
+type timeWrapperEncodePlan struct {
+	next EncodePlan
+}
+
+func (plan timeWrapperEncodePlan) encodeTime(t time.Time, buf []byte) ([]byte, error) {
+	return plan.next.Encode(timeWrapper(t), buf)
+}
+
+func (plan *wrapTimeEncodePlan) SetNext(next EncodePlan) {
+	if p, ok := next.(timeEncodePlan); ok {
+		plan.next = p
+		return
+	}
+	plan.next = timeWrapperEncodePlan{next: next}
 }
 
 func (plan *wrapTimeEncodePlan) Encode(value any, buf []byte) (newBuf []byte, err error) {
-	if p, ok := plan.next.(timeEncodePlan); ok {
-		return p.encodeTime(value.(time.Time), buf), nil
-	}
-	return plan.next.Encode(timeWrapper(value.(time.Time)), buf)
+	return plan.next.encodeTime(value.(time.Time), buf)
 }
 
 type wrapDurationEncodePlan struct {
