@@ -175,10 +175,10 @@ func (encodePlanDateCodecBinary) Encode(value any, buf []byte) (newBuf []byte, e
 }
 
 // encodeTime encodes t as a finite date, for wrapTimeEncodePlan.
-func (encodePlanDateCodecBinary) encodeTime(t time.Time, buf []byte) []byte {
+func (encodePlanDateCodecBinary) encodeTime(t time.Time, buf []byte) ([]byte, error) {
 	tUnix := time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC).Unix()
 	dateEpoch := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC).Unix()
-	return pgio.AppendInt32(buf, int32((tUnix-dateEpoch)/86400))
+	return pgio.AppendInt32(buf, int32((tUnix-dateEpoch)/86400)), nil
 }
 
 type encodePlanDateCodecText struct{}
@@ -206,8 +206,8 @@ func (encodePlanDateCodecText) Encode(value any, buf []byte) (newBuf []byte, err
 }
 
 // encodeTime encodes t as a finite date, for wrapTimeEncodePlan.
-func (encodePlanDateCodecText) encodeTime(t time.Time, buf []byte) []byte {
-	return pgdatetime.AppendDate(buf, t)
+func (encodePlanDateCodecText) encodeTime(t time.Time, buf []byte) ([]byte, error) {
+	return pgdatetime.AppendDate(buf, t), nil
 }
 
 func (DateCodec) PlanScan(m *Map, oid uint32, format int16, target any) ScanPlan {
