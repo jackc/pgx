@@ -3382,6 +3382,18 @@ func testConnContextCanceledCancelsRunningQueryOnServer(t *testing.T, connString
 	}
 }
 
+func TestConstructUnknownProtocolVersion(t *testing.T) {
+	config, err := pgconn.ParseConfig("")
+	require.NoError(t, err)
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+
+	conn, err := pgconn.Construct(&pgconn.HijackedConn{Conn: client, Config: config})
+	require.NoError(t, err)
+	assert.Zero(t, conn.ProtocolVersion())
+}
+
 func TestHijackAndConstruct(t *testing.T) {
 	t.Parallel()
 
@@ -6103,33 +6115,39 @@ func TestConnectNegotiateProtocolVersion(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name                      string
-		clientMinProtocolVersion  string
-		serverNewestMinorProtocol uint32
-		err                       string
+		name                     string
+		clientMinProtocolVersion string
+		serverProtocolVersion    uint32
+		err                      string
 	}{
 		{
-			name:                      "client accepts 3.0 to 3.2 and server negotiates 3.0",
-			clientMinProtocolVersion:  "3.0",
-			serverNewestMinorProtocol: 0,
+			name:                     "client accepts 3.0 to 3.2 and server negotiates 3.0",
+			clientMinProtocolVersion: "3.0",
+			serverProtocolVersion:    pgproto3.ProtocolVersion30,
 		},
 		{
-			name:                      "client accepts only 3.2 and server negotiates 3.0",
-			clientMinProtocolVersion:  "3.2",
-			serverNewestMinorProtocol: 0,
-			err:                       "server protocol version too low",
+			name:                     "client accepts only 3.2 and server negotiates 3.0",
+			clientMinProtocolVersion: "3.2",
+			serverProtocolVersion:    pgproto3.ProtocolVersion30,
+			err:                      "server protocol version too low",
 		},
 		{
-			name:                      "client accepts 3.0 to 3.2 and server negotiates 3.3",
-			clientMinProtocolVersion:  "3.0",
-			serverNewestMinorProtocol: 3,
-			err:                       "server protocol version higher than requested",
+			name:                     "client accepts 3.0 to 3.2 and server negotiates 3.3",
+			clientMinProtocolVersion: "3.0",
+			serverProtocolVersion:    pgproto3.ProtocolVersion32 + 1,
+			err:                      "server protocol version higher than requested",
 		},
 		{
-			name:                      "client accepts 3.0 to 3.2 and server negotiates 3.1",
-			clientMinProtocolVersion:  "3.0",
-			serverNewestMinorProtocol: 1,
-			err:                       "server requested non-existent protocol version 3.1",
+			name:                     "client accepts 3.0 to 3.2 and server negotiates 3.1",
+			clientMinProtocolVersion: "3.0",
+			serverProtocolVersion:    pgproto3.ProtocolVersion30 + 1,
+			err:                      "server requested non-existent protocol version 3.1",
+		},
+		{
+			name:                     "server replies with protocol 2.0",
+			clientMinProtocolVersion: "3.0",
+			serverProtocolVersion:    2 << 16,
+			err:                      "server protocol version too low",
 		},
 	}
 	for _, tt := range tests {
@@ -6138,7 +6156,7 @@ func TestConnectNegotiateProtocolVersion(t *testing.T) {
 
 			steps := []pgmock.Step{
 				pgmock.ExpectAnyMessage(&pgproto3.StartupMessage{ProtocolVersion: pgproto3.ProtocolVersion32, Parameters: map[string]string{}}),
-				pgmock.SendMessage(&pgproto3.NegotiateProtocolVersion{NewestMinorProtocol: tt.serverNewestMinorProtocol}),
+				pgmock.SendMessage(&pgproto3.NegotiateProtocolVersion{NewestMinorProtocol: tt.serverProtocolVersion}),
 			}
 			if tt.err == "" {
 				steps = append(steps,

@@ -583,7 +583,7 @@ func connectOne(ctx context.Context, config *Config, connectConfig *connectOneCo
 		case *pgproto3.ParameterStatus, *pgproto3.NoticeResponse:
 			// handled by ReceiveMessage
 		case *pgproto3.NegotiateProtocolVersion:
-			serverVersion := pgproto3.ProtocolVersion30&0xFFFF0000 | msg.NewestMinorProtocol
+			serverVersion := msg.NewestMinorProtocol
 			if serverVersion < minProtocolVersion {
 				pgConn.conn.Close()
 				return nil, newPerDialConnectError("server protocol version too low", nil)
@@ -780,6 +780,7 @@ func (pgConn *PgConn) Conn() net.Conn {
 
 // ProtocolVersion returns the protocol version negotiated with the server. It is encoded as in the startup message, with
 // the major version in the high 16 bits and the minor version in the low 16 bits (e.g. pgproto3.ProtocolVersion32).
+// It returns zero if the version was omitted when calling Construct.
 func (pgConn *PgConn) ProtocolVersion() uint32 {
 	return pgConn.protocolVersion
 }
@@ -2326,7 +2327,7 @@ func (pgConn *PgConn) CustomData() map[string]any {
 type HijackedConn struct {
 	Conn              net.Conn
 	TLSConfig         *tls.Config       // tls.Config that Conn was negotiated with; nil if Conn is not TLS
-	ProtocolVersion   uint32            // negotiated protocol version
+	ProtocolVersion   uint32            // negotiated protocol version, or zero if unknown
 	PID               uint32            // backend pid
 	SecretKey         []byte            // key to use to send a cancel query message to the server
 	ParameterStatuses map[string]string // parameters that have been reported by the server
@@ -2385,10 +2386,6 @@ func Construct(hc *HijackedConn) (*PgConn, error) {
 		status: connStatusIdle,
 
 		cleanupDone: make(chan struct{}),
-	}
-
-	if pgConn.protocolVersion == 0 {
-		pgConn.protocolVersion = pgproto3.ProtocolVersion30
 	}
 
 	pgConn.contextWatcher = ctxwatch.NewContextWatcher(hc.Config.BuildContextWatcherHandler(pgConn))

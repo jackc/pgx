@@ -8,6 +8,7 @@ import (
 )
 
 type NegotiateProtocolVersion struct {
+	// NewestMinorProtocol contains the full protocol version in startup message format.
 	NewestMinorProtocol uint32
 	UnrecognizedOptions []string
 }
