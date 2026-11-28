@@ -504,40 +504,29 @@ func (w *durationWrapper) ScanInterval(v Interval) error {
 		return fmt.Errorf("cannot scan NULL into *time.Duration")
 	}
 
-	us, ok := intervalToMicroseconds(v)
-	if !ok || us > math.MaxInt64/int64(time.Microsecond) || us < math.MinInt64/int64(time.Microsecond) {
+	duration, ok := intervalToDuration(v)
+	if !ok {
 		return fmt.Errorf("interval of %d months, %d days and %d microseconds is out of range for time.Duration", v.Months, v.Days, v.Microseconds)
 	}
 
-	*w = durationWrapper(time.Duration(us) * time.Microsecond)
+	*w = durationWrapper(duration)
 	return nil
 }
 
-// intervalToMicroseconds converts v to microseconds, counting a month as 30 days.
-// ok is false if the result does not fit in an int64.
-func intervalToMicroseconds(v Interval) (us int64, ok bool) {
-	months, days := int64(v.Months), int64(v.Days)
-	if months > math.MaxInt64/microsecondsPerMonth || months < math.MinInt64/microsecondsPerMonth {
-		return 0, false
-	}
-	if days > math.MaxInt64/microsecondsPerDay || days < math.MinInt64/microsecondsPerDay {
+func intervalToDuration(v Interval) (time.Duration, bool) {
+	// Combine whole days first so fields with opposite signs can cancel.
+	days := int64(v.Months)*daysPerMonth + int64(v.Days) + v.Microseconds/microsecondsPerDay
+	const maxDays = math.MaxInt64 / int64(24*time.Hour)
+	// An opposite-signed remainder can bring one extra day back into range.
+	if days > maxDays+1 || days < -maxDays-1 {
 		return 0, false
 	}
 
-	us, ok = addInt64(months*microsecondsPerMonth, days*microsecondsPerDay)
-	if !ok {
+	us := days*microsecondsPerDay + v.Microseconds%microsecondsPerDay
+	if us > math.MaxInt64/int64(time.Microsecond) || us < math.MinInt64/int64(time.Microsecond) {
 		return 0, false
 	}
-	return addInt64(us, v.Microseconds)
-}
-
-// addInt64 returns a + b, and ok is false if the sum overflows.
-func addInt64(a, b int64) (sum int64, ok bool) {
-	sum = a + b
-	if (b > 0 && sum < a) || (b < 0 && sum > a) {
-		return 0, false
-	}
-	return sum, true
+	return time.Duration(us) * time.Microsecond, true
 }
 
 func (w durationWrapper) IntervalValue() (Interval, error) {

@@ -14,7 +14,7 @@ const (
 	microsecondsPerMinute = 60 * microsecondsPerSecond
 	microsecondsPerHour   = 60 * microsecondsPerMinute
 	microsecondsPerDay    = 24 * microsecondsPerHour
-	microsecondsPerMonth  = 30 * microsecondsPerDay
+	daysPerMonth          = 30
 )
 
 type IntervalScanner interface {

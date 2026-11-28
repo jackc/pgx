@@ -227,6 +227,7 @@ func TestIntervalScanDurationOverflowReturnsError(t *testing.T) {
 	m := pgtype.NewMap()
 	for _, iv := range []pgtype.Interval{
 		{Microseconds: math.MaxInt64/1000 + 1, Valid: true},
+		{Microseconds: math.MinInt64/1000 - 1, Valid: true},
 		{Months: 3600, Valid: true},
 		{Months: -3600, Valid: true},
 		{Months: math.MaxInt32, Valid: true},
@@ -240,6 +241,32 @@ func TestIntervalScanDurationOverflowReturnsError(t *testing.T) {
 			err = m.Scan(pgtype.IntervalOID, format, src, &d)
 			if err == nil {
 				t.Errorf("format %d, interval %+v: expected error, got %v", format, iv, d)
+			}
+		}
+	}
+}
+
+func TestIntervalScanDurationCancellation(t *testing.T) {
+	const usPerDay = int64(24 * time.Hour / time.Microsecond)
+	const maxUS = math.MaxInt64 / int64(time.Microsecond)
+	m := pgtype.NewMap()
+	for _, tt := range []struct {
+		iv   pgtype.Interval
+		want time.Duration
+	}{
+		{pgtype.Interval{Months: 4_000_000, Days: -120_000_000, Microseconds: 1, Valid: true}, time.Microsecond},
+		{pgtype.Interval{Days: 106_752_000, Microseconds: -106_751_000 * usPerDay, Valid: true}, 1000 * 24 * time.Hour},
+		{pgtype.Interval{Days: int32(maxUS/usPerDay + 1), Microseconds: maxUS%usPerDay - usPerDay, Valid: true}, time.Duration(maxUS) * time.Microsecond},
+		{pgtype.Interval{Days: -int32(maxUS/usPerDay + 1), Microseconds: usPerDay - maxUS%usPerDay, Valid: true}, -time.Duration(maxUS) * time.Microsecond},
+	} {
+		for _, format := range []int16{pgtype.TextFormatCode, pgtype.BinaryFormatCode} {
+			src, err := m.Encode(pgtype.IntervalOID, format, tt.iv, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got time.Duration
+			if err := m.Scan(pgtype.IntervalOID, format, src, &got); err != nil || got != tt.want {
+				t.Errorf("format %d, interval %+v: got (%v, %v), want (%v, nil)", format, tt.iv, got, err, tt.want)
 			}
 		}
 	}
