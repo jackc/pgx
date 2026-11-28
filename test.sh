@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # test.sh - Run the pgx test suite against a database target.
 #
-#   ./test.sh                        PostgreSQL 18 (default)
-#   ./test.sh pg14                   PostgreSQL 14
+#   ./test.sh                        PostgreSQL 19 (default)
+#   ./test.sh pg15                   PostgreSQL 15
 #   ./test.sh crdb                   CockroachDB
 #   ./test.sh all                    every target, sequentially
 #   ./test.sh pg16 -run TestConnect  trailing arguments are passed to `go test`
 #
-# `mise run dev` starts PostgreSQL 18 and the supervisor. Other targets start for a test and stop
+# `mise run dev` starts PostgreSQL 19 and the supervisor. Other targets start for a test and stop
 # afterwards unless they were explicitly prewarmed with `mise run db:start`. See DEVELOPMENT.md.
 #
 # The logic lives in scripts/runtests.rb, which builds each target's PGX_TEST_* environment from

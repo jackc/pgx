@@ -40,8 +40,9 @@ bind_address = "127.0.0.1"
 # One PostgreSQL cluster per major (scripts/devdb.rb). All five share one Unix socket directory —
 # sockets are named .s.PGSQL.<port>, so the port is what distinguishes them, exactly as the
 # devcontainer's shared /var/run/postgresql volume worked.
+# Reuse the retired PG14 slot to preserve every existing port assignment.
 [[ports]]
-name = "PGPORT_14"
+name = "PGPORT_19"
 
 [[ports]]
 name = "PGPORT_15"

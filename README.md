@@ -103,8 +103,8 @@ It is also possible to use the `database/sql` interface and convert a connection
 
 ## Development and Testing
 
-Each checkout has its own PostgreSQL 14-18 clusters and CockroachDB node, so the whole test matrix
-is available locally on macOS, on Linux, or in the included devcontainer. Only PostgreSQL 18 stays
+Each checkout has its own PostgreSQL 15-19 clusters and CockroachDB node, so the whole test matrix
+is available locally on macOS, on Linux, or in the included devcontainer. Only PostgreSQL 19 stays
 running by default; other targets start and stop around their tests:
 
 ```sh
@@ -113,12 +113,12 @@ export PATH="$HOME/.local/bin:$PATH" # if mise was just installed
 mise trust
 mise install        # project tools
 mise run dev:init   # checkout ports and certificates
-mise run dev        # start PostgreSQL 18 and the on-demand database supervisor
-./test.sh           # the suite against PostgreSQL 18
+mise run dev        # start PostgreSQL 19 and the on-demand database supervisor
+./test.sh           # the suite against PostgreSQL 19
 ./test.sh all       # every target, starting and stopping each server as needed
 ```
 
-Host setup installs PostgreSQL 14-18 and Ruby build dependencies. It does not install project
+Host setup installs PostgreSQL 15-19 and Ruby build dependencies. It does not install project
 tools or initialize the checkout; those remain separate steps above. The devcontainer already
 provides the host prerequisites.
 
@@ -132,7 +132,7 @@ See the presentation at Golang Estonia, [PGX Top to Bottom](https://www.youtube.
 
 ## Supported Go and PostgreSQL Versions
 
-pgx supports the same versions of Go and PostgreSQL that are supported by their respective teams. For [Go](https://golang.org/doc/devel/release.html#policy) that is the two most recent major releases and for [PostgreSQL](https://www.postgresql.org/support/versioning/) the major releases in the last 5 years. This means pgx supports Go 1.25 and higher and PostgreSQL 14 and higher. pgx also is tested against the latest version of [CockroachDB](https://www.cockroachlabs.com/product/).
+pgx supports the same versions of Go and PostgreSQL that are supported by their respective teams. For [Go](https://golang.org/doc/devel/release.html#policy) that is the two most recent major releases and for [PostgreSQL](https://www.postgresql.org/support/versioning/) the major releases in the last 5 years. This means pgx supports Go 1.25 and higher and PostgreSQL 15 and higher. pgx also is tested against the latest version of [CockroachDB](https://www.cockroachlabs.com/product/).
 
 ## Version Policy
 

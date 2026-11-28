@@ -11,8 +11,8 @@ export PATH="$HOME/.local/bin:$PATH" # if mise was just installed
 mise trust          # trust this checkout's configuration
 mise install        # tool versions from mise.toml
 mise run dev:init   # this checkout's ports and certificates
-mise run dev        # start PostgreSQL 18 and the on-demand database supervisor
-./test.sh           # the suite against PostgreSQL 18
+mise run dev        # start PostgreSQL 19 and the on-demand database supervisor
+./test.sh           # the suite against PostgreSQL 19
 ./test.sh all       # every target; non-default servers start and stop around their tests
 ```
 
@@ -31,7 +31,7 @@ scripts/setup-host
 ```
 
 On macOS, install [Homebrew](https://brew.sh) first. The script uses `Brewfile` to install
-PostgreSQL 14-18 and Ruby build dependencies. On Ubuntu, it uses sudo when needed, configures
+PostgreSQL 15-19 and Ruby build dependencies. On Ubuntu, it uses sudo when needed, configures
 the official PostgreSQL apt repository, and installs the same server versions and build
 dependencies. Other Linux distributions require manual prerequisite installation.
 
@@ -46,7 +46,7 @@ the remaining commands above explicitly as your regular development user.
 - **Do not** `brew services start` any of them, and on Debian do not let the packages create a
   machine-wide cluster. pgx runs its own clusters per checkout.
 - The Homebrew formulas are *keg-only*, so `psql` and `pg_isready` are not on your `PATH` after
-  install. `mise.toml` adds PostgreSQL 18's `bin` to `PATH` for this project — one client serves
+  install. `mise.toml` adds PostgreSQL 19's `bin` to `PATH` for this project — one client serves
   every server, since libpq is backward compatible.
 - Only the majors you actually test against need to be installed. `mise run dev` looks for each
   one's server binaries and names any that are missing; `./test.sh pg15` reports a direct install
@@ -114,8 +114,8 @@ automatically.
 
 ## 3. The databases
 
-`mise run dev` starts PostgreSQL 18 under
-[process-compose](https://github.com/F1bonacc1/process-compose). PostgreSQL 14-17 and a single-node
+`mise run dev` starts PostgreSQL 19 under
+[process-compose](https://github.com/F1bonacc1/process-compose). PostgreSQL 15-18 and a single-node
 in-memory CockroachDB are registered with the same supervisor but disabled initially, ready to be
 started by a test or an explicit `db:start`. `mise run dev:all` eagerly starts every available
 server. These are the same services the devcontainer used to run as containers; they are now
@@ -124,7 +124,7 @@ ordinary processes against this checkout's own clusters.
 Each PostgreSQL server initializes its cluster on first start — `initdb`, this project's
 `pg_hba.conf`, and the TLS certificates — then creates `pgx_test` with its extensions and its
 `pgx_md5` / `pgx_scram` / `pgx_pw` / `pgx_ssl` / `pgx_sslcert` roles. The default server uses its
-follow-on `pg18-setup` process; the lazy lifecycle performs the same idempotent setup directly for
+follow-on `pg19-setup` process; the lazy lifecycle performs the same idempotent setup directly for
 an on-demand target. Restarts are free once the cluster exists. If setup fails partway it drops the
 half-built database so the next start retries rather than reporting it as present.
 
@@ -138,7 +138,7 @@ mise run db:start pg16 crdb               # prewarm one or more targets
 mise run db:stop pg16 crdb                # stop them again
 mise run db:start all                     # prewarm every target
 process-compose down                     # stop this checkout's stack only
-mise run db:psql                         # psql against the already-running PostgreSQL 18
+mise run db:psql                         # psql against the already-running PostgreSQL 19
 mise run db:start pg16                   # prewarm PostgreSQL 16 before interactive use
 mise run db:psql 16                      # psql against PostgreSQL 16
 mise run db:psql 16 -c 'select 1'        # arguments after the major go to psql
@@ -170,8 +170,8 @@ other is using.
 ## 4. Running tests
 
 ```sh
-./test.sh                        # PostgreSQL 18, the default target
-./test.sh pg14                   # PostgreSQL 14
+./test.sh                        # PostgreSQL 19, the default target
+./test.sh pg15                   # PostgreSQL 15
 ./test.sh crdb                   # CockroachDB
 ./test.sh all                    # every target, sequentially
 ./test.sh pg16 -run TestConnect  # trailing arguments go to `go test`
@@ -180,10 +180,10 @@ other is using.
 `mise run test` and `mise run test:all` are equivalent. All of them require the stack to be
 running, but only their selected database target needs to be up. A stopped target is started,
 bootstrapped, and stopped automatically. `./test.sh all` does this sequentially, so at most the
-default PostgreSQL 18 plus one additional database is normally resident.
+default PostgreSQL 19 plus one additional database is normally resident.
 
 A bare `go test ./...` also works: mise loads `.dev/derived.env`, which carries the default
-target's full `PGX_TEST_*` set, so an activated shell is already pointed at PostgreSQL 18.
+target's full `PGX_TEST_*` set, so an activated shell is already pointed at PostgreSQL 19.
 
 Those connection strings have exactly one definition, `scripts/lib/test_targets.rb`. Both consumers
 — the generated `.dev/derived.env` and `./test.sh <target>` — read it, so there is no second copy
@@ -199,7 +199,7 @@ tests, which are CI-only or manual.
 
 | Command | What it does |
 |---|---|
-| `mise run dev` | start PostgreSQL 18 and the on-demand database supervisor |
+| `mise run dev` | start PostgreSQL 19 and the on-demand database supervisor |
 | `mise run dev:all` | eagerly start every available database |
 | `mise run dev -- -D` | start the default stack detached, for CI and agents |
 | `mise run dev:wait` / `dev:down` | wait for a detached stack / stop it |
@@ -235,5 +235,5 @@ everything, including tasks with no mise wrapper (`references:*`, `db:setup`).
   `ci/setup_test.bash` and carries its own copy of the connection strings. Local runs and CI
   exercise the same auth paths — `PGX_TEST_DATABASE` connects as `pgx_md5`, and one
   `testsetup/pg_hba.conf` serves both — but the two setups are still independent.
-- **PgBouncer and the PG18 OAuth validator module** are exercised only in CI. Neither is part of
+- **PgBouncer and the PG18+ OAuth validator module** are exercised only in CI. Neither is part of
   the local stack, and both were absent from the devcontainer too.
