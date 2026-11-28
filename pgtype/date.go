@@ -147,7 +147,7 @@ func (DateCodec) PlanEncode(m *Map, oid uint32, format int16, value any) EncodeP
 
 type encodePlanDateCodecBinary struct{}
 
-func (encodePlanDateCodecBinary) Encode(value any, buf []byte) (newBuf []byte, err error) {
+func (plan encodePlanDateCodecBinary) Encode(value any, buf []byte) (newBuf []byte, err error) {
 	date, err := value.(DateValuer).DateValue()
 	if err != nil {
 		return nil, err
@@ -160,11 +160,7 @@ func (encodePlanDateCodecBinary) Encode(value any, buf []byte) (newBuf []byte, e
 	var daysSinceDateEpoch int32
 	switch date.InfinityModifier {
 	case Finite:
-		tUnix := time.Date(date.Time.Year(), date.Time.Month(), date.Time.Day(), 0, 0, 0, 0, time.UTC).Unix()
-		dateEpoch := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC).Unix()
-
-		secSinceDateEpoch := tUnix - dateEpoch
-		daysSinceDateEpoch = int32(secSinceDateEpoch / 86400)
+		return plan.encodeTime(date.Time, buf)
 	case Infinity:
 		daysSinceDateEpoch = infinityDayOffset
 	case NegativeInfinity:
@@ -174,7 +170,7 @@ func (encodePlanDateCodecBinary) Encode(value any, buf []byte) (newBuf []byte, e
 	return pgio.AppendInt32(buf, daysSinceDateEpoch), nil
 }
 
-// encodeTime encodes t as a finite date, for wrapTimeEncodePlan.
+// encodeTime encodes t as a finite date.
 func (encodePlanDateCodecBinary) encodeTime(t time.Time, buf []byte) ([]byte, error) {
 	tUnix := time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC).Unix()
 	dateEpoch := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC).Unix()
@@ -183,7 +179,7 @@ func (encodePlanDateCodecBinary) encodeTime(t time.Time, buf []byte) ([]byte, er
 
 type encodePlanDateCodecText struct{}
 
-func (encodePlanDateCodecText) Encode(value any, buf []byte) (newBuf []byte, err error) {
+func (plan encodePlanDateCodecText) Encode(value any, buf []byte) (newBuf []byte, err error) {
 	date, err := value.(DateValuer).DateValue()
 	if err != nil {
 		return nil, err
@@ -195,7 +191,7 @@ func (encodePlanDateCodecText) Encode(value any, buf []byte) (newBuf []byte, err
 
 	switch date.InfinityModifier {
 	case Finite:
-		buf = pgdatetime.AppendDate(buf, date.Time)
+		return plan.encodeTime(date.Time, buf)
 	case Infinity:
 		buf = append(buf, "infinity"...)
 	case NegativeInfinity:
@@ -205,7 +201,7 @@ func (encodePlanDateCodecText) Encode(value any, buf []byte) (newBuf []byte, err
 	return buf, nil
 }
 
-// encodeTime encodes t as a finite date, for wrapTimeEncodePlan.
+// encodeTime encodes t as a finite date.
 func (encodePlanDateCodecText) encodeTime(t time.Time, buf []byte) ([]byte, error) {
 	return pgdatetime.AppendDate(buf, t), nil
 }
