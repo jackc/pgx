@@ -76,17 +76,27 @@ func TestSASLInitialResponseDecodeLengthMismatch(t *testing.T) {
 func TestSASLInitialResponseEncodeDecodeRoundTrip(t *testing.T) {
 	t.Parallel()
 
-	original := pgproto3.SASLInitialResponse{
-		AuthMechanism: "SCRAM-SHA-256",
-		Data:          []byte("n,,n=,r=abcdef"),
-	}
-	encoded, err := original.Encode(nil)
-	require.NoError(t, err)
+	for _, tc := range []struct {
+		name    string
+		data    []byte
+		wireLen int32
+	}{
+		{"absent", nil, -1},
+		{"empty", []byte{}, 0},
+		{"non-empty", []byte("n,,n=,r=abcdef"), 14},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			original := pgproto3.SASLInitialResponse{AuthMechanism: "SCRAM-SHA-256", Data: tc.data}
+			encoded, err := original.Encode(nil)
+			require.NoError(t, err)
 
-	// Strip the message type byte and length prefix that Encode adds.
-	var decoded pgproto3.SASLInitialResponse
-	err = decoded.Decode(encoded[5:])
-	require.NoError(t, err)
-	require.Equal(t, original.AuthMechanism, decoded.AuthMechanism)
-	require.Equal(t, original.Data, decoded.Data)
+			// Strip the message type byte and length prefix that Encode adds.
+			body := encoded[5:]
+			require.Equal(t, saslInitialResponseSrc(tc.wireLen, tc.data), body)
+
+			var decoded pgproto3.SASLInitialResponse
+			require.NoError(t, decoded.Decode(body))
+			require.Equal(t, original, decoded)
+		})
+	}
 }

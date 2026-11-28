@@ -12,7 +12,7 @@ import (
 
 type SASLInitialResponse struct {
 	AuthMechanism string
-	Data          []byte
+	Data          []byte // nil indicates an absent initial response.
 }
 
 // Frontend identifies this message as sendable by a PostgreSQL frontend.
@@ -67,8 +67,12 @@ func (src *SASLInitialResponse) Encode(dst []byte) ([]byte, error) {
 	dst = append(dst, []byte(src.AuthMechanism)...)
 	dst = append(dst, 0)
 
-	dst = pgio.AppendInt32(dst, int32(len(src.Data)))
-	dst = append(dst, src.Data...)
+	if src.Data == nil {
+		dst = pgio.AppendInt32(dst, -1)
+	} else {
+		dst = pgio.AppendInt32(dst, int32(len(src.Data)))
+		dst = append(dst, src.Data...)
+	}
 
 	return finishMessage(dst, sp)
 }
