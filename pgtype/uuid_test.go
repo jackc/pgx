@@ -2,7 +2,9 @@ package pgtype_test
 
 import (
 	"context"
+	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgtype"
@@ -183,5 +185,27 @@ func TestUUIDRejectsMisplacedHyphens(t *testing.T) {
 		var u pgtype.UUID
 		require.Errorf(t, u.Scan(s), "Scan(%q)", s)
 		require.Errorf(t, u.UnmarshalJSON([]byte(`"`+s+`"`)), "UnmarshalJSON(%q)", s)
+	}
+}
+
+func TestUUIDSeparators(t *testing.T) {
+	const canonical = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"
+	for _, s := range []string{canonical, strings.ToUpper(canonical), strings.ReplaceAll(canonical, "-", "")} {
+		t.Run(s, func(t *testing.T) {
+			var u pgtype.UUID
+			require.NoError(t, u.Scan(s))
+			require.Equal(t, canonical, u.String())
+		})
+	}
+
+	m := pgtype.NewMap()
+	for _, pos := range []int{8, 13, 18, 23} {
+		s := canonical[:pos] + "a" + canonical[pos+1:]
+		t.Run(s, func(t *testing.T) {
+			var u pgtype.UUID
+			require.Error(t, u.Scan(s))
+			require.Error(t, json.Unmarshal([]byte(`"`+s+`"`), &u))
+			require.Error(t, m.Scan(pgtype.UUIDOID, pgtype.TextFormatCode, []byte(s), &u))
+		})
 	}
 }
