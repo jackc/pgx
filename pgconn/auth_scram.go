@@ -44,7 +44,7 @@ const (
 // channel binding. A mechanism selection alone is not proof of authentication;
 // the server signature must be verified before returning channelBound=true.
 func (c *PgConn) scramAuth(serverAuthMechanisms []string) (channelBound bool, err error) {
-	sc, err := newScramClient(serverAuthMechanisms, c.config.Password)
+	sc, err := newScramClient(serverAuthMechanisms, c.password)
 	if err != nil {
 		return false, err
 	}

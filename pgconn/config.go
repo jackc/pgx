@@ -218,6 +218,9 @@ type FallbackConfig struct {
 	Host      string // host (e.g. localhost) or path to unix domain socket directory (e.g. /private/tmp)
 	Port      uint16
 	TLSConfig *tls.Config // nil disables TLS
+
+	hasPassword bool   // true when password was resolved per fallback (e.g. from passfile)
+	password    string // per-fallback password overriding Config.Password when hasPassword is true
 }
 
 // connectOneConfig is the configuration for a single attempt to connect to a single host.
@@ -226,6 +229,7 @@ type connectOneConfig struct {
 	address          string
 	originalHostname string      // original hostname before resolving
 	tlsConfig        *tls.Config // nil disables TLS
+	password         string
 }
 
 // isAbsolutePath checks if the provided value is an absolute path either
@@ -343,9 +347,6 @@ func NetworkAddress(host string, port uint16) (network, address string) {
 // rejected before any filesystem access occurs.
 //
 // Other known differences with libpq:
-//
-// When multiple hosts are specified, libpq allows them to have different passwords set via the .pgpass file. pgconn
-// does not.
 //
 // URL query parameters that libpq does not recognize cause libpq to fail with an "invalid URI query parameter" error.
 // ParseConfig accepts them: they become runtime parameters or pgx-specific options (e.g. pool_max_conns).
@@ -647,11 +648,11 @@ func ParseConfigWithOptions(connString string, options ParseConfigOptions) (*Con
 	if config.Password == "" {
 		passfile, err := pgpassfile.ReadPassfile(settings["passfile"])
 		if err == nil {
-			host := config.Host
-			if network, _ := NetworkAddress(config.Host, config.Port); network == "unix" {
-				host = "localhost"
+			config.Password = lookupPassfilePassword(passfile, config.Host, config.Port, config.Database, config.User)
+			for _, fb := range config.Fallbacks {
+				fb.password = lookupPassfilePassword(passfile, fb.Host, fb.Port, config.Database, config.User)
+				fb.hasPassword = true
 			}
-			config.Password = passfile.FindPassword(host, strconv.Itoa(int(config.Port)), config.Database, config.User)
 		}
 	}
 
@@ -724,6 +725,13 @@ func ParseConfigWithOptions(connString string, options ParseConfigOptions) (*Con
 	}
 
 	return config, nil
+}
+
+func lookupPassfilePassword(passfile *pgpassfile.Passfile, host string, port uint16, database, user string) string {
+	if network, _ := NetworkAddress(host, port); network == "unix" {
+		host = "localhost"
+	}
+	return passfile.FindPassword(host, strconv.Itoa(int(port)), database, user)
 }
 
 func mergeSettings(settingSets ...map[string]string) map[string]string {

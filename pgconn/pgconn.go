@@ -90,7 +90,8 @@ type PgConn struct {
 
 	customData map[string]any
 
-	config *Config
+	config   *Config
+	password string
 
 	status byte // One of connStatus* constants
 
@@ -190,9 +191,11 @@ func buildConnectOneConfigs(ctx context.Context, config *Config) ([]*connectOneC
 	// Simplify usage by treating primary config and fallbacks the same.
 	fallbackConfigs := []*FallbackConfig{
 		{
-			Host:      config.Host,
-			Port:      config.Port,
-			TLSConfig: config.TLSConfig,
+			Host:        config.Host,
+			Port:        config.Port,
+			TLSConfig:   config.TLSConfig,
+			hasPassword: true,
+			password:    config.Password,
 		},
 	}
 	fallbackConfigs = append(fallbackConfigs, config.Fallbacks...)
@@ -202,6 +205,10 @@ func buildConnectOneConfigs(ctx context.Context, config *Config) ([]*connectOneC
 	var allErrors []error
 
 	for _, fb := range fallbackConfigs {
+		password := config.Password
+		if fb.hasPassword {
+			password = fb.password
+		}
 		// skip resolve for unix sockets
 		if isAbsolutePath(fb.Host) {
 			network, address := NetworkAddress(fb.Host, fb.Port)
@@ -210,6 +217,7 @@ func buildConnectOneConfigs(ctx context.Context, config *Config) ([]*connectOneC
 				address:          address,
 				originalHostname: fb.Host,
 				tlsConfig:        fb.TLSConfig,
+				password:         password,
 			})
 
 			continue
@@ -234,6 +242,7 @@ func buildConnectOneConfigs(ctx context.Context, config *Config) ([]*connectOneC
 					address:          address,
 					originalHostname: fb.Host,
 					tlsConfig:        fb.TLSConfig,
+					password:         password,
 				})
 			} else {
 				network, address := NetworkAddress(ip, fb.Port)
@@ -242,6 +251,7 @@ func buildConnectOneConfigs(ctx context.Context, config *Config) ([]*connectOneC
 					address:          address,
 					originalHostname: fb.Host,
 					tlsConfig:        fb.TLSConfig,
+					password:         password,
 				})
 			}
 		}
@@ -329,6 +339,7 @@ func connectOne(ctx context.Context, config *Config, connectConfig *connectOneCo
 ) (*PgConn, error) {
 	pgConn := new(PgConn)
 	pgConn.config = config
+	pgConn.password = connectConfig.password
 	pgConn.cleanupDone = make(chan struct{})
 	pgConn.customData = make(map[string]any)
 
@@ -497,7 +508,7 @@ func connectOne(ctx context.Context, config *Config, connectConfig *connectOneCo
 			if err := requireAuthPolicy.check(authMethodPassword); err != nil {
 				return requireAuthFail(err)
 			}
-			err = pgConn.txPasswordMessage(pgConn.config.Password)
+			err = pgConn.txPasswordMessage(pgConn.password)
 			if err != nil {
 				pgConn.conn.Close()
 				return nil, newPerDialConnectError("failed to write password message", err)
@@ -507,7 +518,7 @@ func connectOne(ctx context.Context, config *Config, connectConfig *connectOneCo
 			if err := requireAuthPolicy.check(authMethodMD5); err != nil {
 				return requireAuthFail(err)
 			}
-			digestedPassword := "md5" + hexMD5(hexMD5(pgConn.config.Password+pgConn.config.User)+string(msg.Salt[:]))
+			digestedPassword := "md5" + hexMD5(hexMD5(pgConn.password+pgConn.config.User)+string(msg.Salt[:]))
 			err = pgConn.txPasswordMessage(digestedPassword)
 			if err != nil {
 				pgConn.conn.Close()
