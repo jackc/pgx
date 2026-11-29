@@ -53,6 +53,21 @@ func TestConnQueryNamedArgsDollarQuotedStrings(t *testing.T) {
 	})
 }
 
+func TestConnQueryDollarQuoteReplacementCharacter(test *testing.T) {
+	test.Parallel()
+	ctx := context.Background()
+	pgxtest.RunWithQueryExecModes(ctx, test, defaultConnTestRunner, nil, func(ctx context.Context, subtest testing.TB, conn *pgx.Conn) {
+		for _, tag := range []string{"�", "tag�"} {
+			var literal, argument string
+			query := "select $" + tag + "$$it's$$" + tag + "$, $1::text"
+			err := conn.QueryRow(ctx, query, "ok").Scan(&literal, &argument)
+			require.NoError(subtest, err)
+			assert.Equal(subtest, "$it's$", literal)
+			assert.Equal(subtest, "ok", argument)
+		}
+	})
+}
+
 func TestConnQueryScan(t *testing.T) {
 	t.Parallel()
 

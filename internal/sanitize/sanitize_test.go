@@ -126,6 +126,14 @@ func TestNewQuery(t *testing.T) {
 			expected: sanitize.Query{Parts: []sanitize.Part{"select $t1$body$2$t1$, ", 3}},
 		},
 		{
+			sql:      "select $�$$it's$$�$, $1::text",
+			expected: sanitize.Query{Parts: []sanitize.Part{"select $�$$it's$$�$, ", 1, "::text"}},
+		},
+		{
+			sql:      "select $tag�$$it's$$tag�$, $1::text",
+			expected: sanitize.Query{Parts: []sanitize.Part{"select $tag�$$it's$$tag�$, ", 1, "::text"}},
+		},
+		{
 			// Dollar-quoted string may contain nested $$ sequences that don't match the outer tag.
 			sql:      "select $outer$ $$ still inside $1 $$ $outer$, $1",
 			expected: sanitize.Query{Parts: []sanitize.Part{"select $outer$ $$ still inside $1 $$ $outer$, ", 1}},
