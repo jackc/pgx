@@ -855,6 +855,25 @@ func (scanPlanBinaryNumericToTextScanner) Scan(src []byte, dst any) error {
 	return scanner.ScanText(Text{String: string(sbuf), Valid: true})
 }
 
+// parseNumericInfinityModifier parses the spellings PostgreSQL accepts for a
+// numeric infinity: "inf" or "infinity" (case-insensitive) with an optional
+// leading sign. It returns false if str is not an infinity spelling.
+func parseNumericInfinityModifier(str string) (InfinityModifier, bool) {
+	modifier := Infinity
+	if len(str) > 0 && (str[0] == '+' || str[0] == '-') {
+		if str[0] == '-' {
+			modifier = NegativeInfinity
+		}
+		str = str[1:]
+	}
+
+	if strings.EqualFold(str, "inf") || strings.EqualFold(str, "infinity") {
+		return modifier, true
+	}
+
+	return Finite, false
+}
+
 type scanPlanTextAnyToNumericScanner struct{}
 
 func (scanPlanTextAnyToNumericScanner) Scan(src []byte, dst any) error {
@@ -864,13 +883,15 @@ func (scanPlanTextAnyToNumericScanner) Scan(src []byte, dst any) error {
 		return scanner.ScanNumeric(Numeric{})
 	}
 
-	switch string(src) {
-	case "NaN":
+	// PostgreSQL accepts the special values case-insensitively. NaN does not
+	// allow a sign, while the infinity values accept "inf" or "infinity" with
+	// an optional sign.
+	if strings.EqualFold(string(src), "NaN") {
 		return scanner.ScanNumeric(Numeric{NaN: true, Valid: true})
-	case "Infinity":
-		return scanner.ScanNumeric(Numeric{InfinityModifier: Infinity, Valid: true})
-	case "-Infinity":
-		return scanner.ScanNumeric(Numeric{InfinityModifier: NegativeInfinity, Valid: true})
+	}
+
+	if modifier, ok := parseNumericInfinityModifier(string(src)); ok {
+		return scanner.ScanNumeric(Numeric{InfinityModifier: modifier, Valid: true})
 	}
 
 	num, exp, err := parseNumericString(string(src))

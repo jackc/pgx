@@ -128,6 +128,44 @@ func TestNumericScanScientificErrors(t *testing.T) {
 	}
 }
 
+func TestNumericScanSpecialValues(t *testing.T) {
+	// PostgreSQL accepts the special numeric values case-insensitively. The
+	// infinity values may be written as "inf" or "infinity" with an optional
+	// sign, but NaN does not allow a sign.
+	for _, tt := range []struct {
+		src  string
+		want pgtype.Numeric
+	}{
+		{src: "NaN", want: pgtype.Numeric{NaN: true, Valid: true}},
+		{src: "nan", want: pgtype.Numeric{NaN: true, Valid: true}},
+		{src: "NAN", want: pgtype.Numeric{NaN: true, Valid: true}},
+		{src: "Infinity", want: pgtype.Numeric{InfinityModifier: pgtype.Infinity, Valid: true}},
+		{src: "infinity", want: pgtype.Numeric{InfinityModifier: pgtype.Infinity, Valid: true}},
+		{src: "INFINITY", want: pgtype.Numeric{InfinityModifier: pgtype.Infinity, Valid: true}},
+		{src: "inf", want: pgtype.Numeric{InfinityModifier: pgtype.Infinity, Valid: true}},
+		{src: "Inf", want: pgtype.Numeric{InfinityModifier: pgtype.Infinity, Valid: true}},
+		{src: "+inf", want: pgtype.Numeric{InfinityModifier: pgtype.Infinity, Valid: true}},
+		{src: "+Infinity", want: pgtype.Numeric{InfinityModifier: pgtype.Infinity, Valid: true}},
+		{src: "-Infinity", want: pgtype.Numeric{InfinityModifier: pgtype.NegativeInfinity, Valid: true}},
+		{src: "-infinity", want: pgtype.Numeric{InfinityModifier: pgtype.NegativeInfinity, Valid: true}},
+		{src: "-inf", want: pgtype.Numeric{InfinityModifier: pgtype.NegativeInfinity, Valid: true}},
+		{src: "-INF", want: pgtype.Numeric{InfinityModifier: pgtype.NegativeInfinity, Valid: true}},
+	} {
+		t.Run(tt.src, func(t *testing.T) {
+			var got pgtype.Numeric
+			require.NoError(t, got.Scan(tt.src))
+			require.Equal(t, tt.want, got)
+		})
+	}
+
+	for _, src := range []string{"+NaN", "-NaN", "infi", "nana", "inf5"} {
+		t.Run("invalid "+src, func(t *testing.T) {
+			var n pgtype.Numeric
+			require.EqualError(t, n.Scan(src), src+" is not a number")
+		})
+	}
+}
+
 func TestNumericCodec(t *testing.T) {
 	skipCockroachDB(t, "server formats numeric text format differently")
 
