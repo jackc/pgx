@@ -410,7 +410,7 @@ func scanDollarQuoteTag(src string) (int, bool) {
 		if r == '$' {
 			return i, true
 		}
-		if !isDollarTagRune(r, first) {
+		if (r == utf8.RuneError && w != replacementcharacterwidth) || !isDollarTagRune(r, first) {
 			return 0, false
 		}
 		first = false
@@ -429,7 +429,7 @@ func isDollarTagRune(r rune, first bool) bool {
 		return true
 	case !first && '0' <= r && r <= '9':
 		return true
-	case r >= 0x80 && r != utf8.RuneError:
+	case r >= 0x80:
 		return true
 	}
 	return false
