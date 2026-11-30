@@ -57,6 +57,32 @@ func TestBitsCodecVarbit(t *testing.T) {
 	})
 }
 
+func TestBitsCodecVarbitEmptyText(t *testing.T) {
+	m := pgtype.NewMap()
+	bits := pgtype.Bits{Len: 0, Valid: true}
+
+	buf, err := m.Encode(pgtype.VarbitOID, pgtype.TextFormatCode, bits, []byte("prefix"))
+	require.NoError(t, err)
+	require.Equal(t, []byte("prefix"), buf)
+
+	buf, err = m.Encode(pgtype.VarbitOID, pgtype.TextFormatCode, pgtype.Bits{}, []byte("prefix"))
+	require.NoError(t, err)
+	require.Nil(t, buf)
+
+	buf, err = m.Encode(pgtype.VarbitOID, pgtype.BinaryFormatCode, bits, nil)
+	require.NoError(t, err)
+	require.Equal(t, []byte{0, 0, 0, 0}, buf)
+
+	buf, err = m.Encode(pgtype.VarbitOID, pgtype.TextFormatCode, bits, nil)
+	require.NoError(t, err)
+	require.Equal(t, []byte{}, buf)
+
+	var got pgtype.Bits
+	require.NoError(t, m.Scan(pgtype.VarbitOID, pgtype.TextFormatCode, buf, &got))
+	require.True(t, got.Valid)
+	require.Zero(t, got.Len)
+}
+
 func TestBitsLenExceedsBytes(t *testing.T) {
 	bits := pgtype.Bits{Bytes: []byte{0xff}, Len: 9, Valid: true}
 

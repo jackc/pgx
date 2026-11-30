@@ -117,6 +117,10 @@ func (encodePlanBitsCodecText) Encode(value any, buf []byte) (newBuf []byte, err
 		return nil, fmt.Errorf("invalid Bits: Len %d requires %d bytes, have %d", bits.Len, (int64(bits.Len)+7)/8, len(bits.Bytes))
 	}
 
+	if bits.Len == 0 && buf == nil {
+		return []byte{}, nil
+	}
+
 	for i := int32(0); i < bits.Len; i++ {
 		byteIdx := i / 8
 		bitMask := byte(128 >> byte(i%8))
