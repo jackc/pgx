@@ -35,7 +35,7 @@ func (qq *QueuedQuery) Query(fn func(rows Rows) error) {
 	}
 }
 
-// Query sets fn to be called when the response to qq is received.
+// QueryRow sets fn to be called when the response to qq is received.
 func (qq *QueuedQuery) QueryRow(fn func(row Row) error) {
 	qq.Fn = func(br BatchResults) error {
 		row := br.QueryRow()
