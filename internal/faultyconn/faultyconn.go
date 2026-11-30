@@ -30,7 +30,7 @@ type Conn struct {
 	frontend        *pgproto3.Frontend
 }
 
-// NewConn creates a new Conn that proxies the messages sent to and from the given net.Conn. New can be used with
+// New creates a new Conn that proxies the messages sent to and from the given net.Conn. New can be used with
 // pgconn.Config.AfterNetConnect to wrap a net.Conn for testing purposes.
 func New(c net.Conn) *Conn {
 	fromFrontendBuf := &bytes.Buffer{}
