@@ -178,3 +178,40 @@ func BenchmarkFrontendForwardDataRows(b *testing.B) {
 		})
 	}
 }
+
+func TestFrontendDecodeRawPreservesBufferedInput(t *testing.T) {
+	t.Parallel()
+
+	bindComplete := []byte{'2', 0, 0, 0, 4}
+	ready := []byte{'Z', 0, 0, 0, 5, 'I'}
+	f := pgproto3.NewFrontend(bytes.NewReader(append(bytes.Clone(bindComplete), ready...)), io.Discard)
+
+	raw, err := f.ReceiveRaw()
+	require.NoError(t, err)
+	msg, err := f.DecodeRaw(raw)
+	require.NoError(t, err)
+	require.IsType(t, &pgproto3.BindComplete{}, msg)
+	require.Equal(t, bindComplete, raw)
+
+	msg, err = f.Receive()
+	require.NoError(t, err)
+	require.Equal(t, &pgproto3.ReadyForQuery{TxStatus: 'I'}, msg)
+}
+
+func TestFrontendDecodeRawPreservesInterruptedReceive(t *testing.T) {
+	t.Parallel()
+
+	server := &interruptReader{}
+	server.push([]byte{'Z', 0, 0, 0, 5})
+	f := pgproto3.NewFrontend(server, io.Discard)
+	_, err := f.Receive()
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+
+	_, err = f.DecodeRaw([]byte{'Z', 0, 0, 0, 4})
+	require.Error(t, err)
+
+	server.push([]byte{'I'})
+	msg, err := f.Receive()
+	require.NoError(t, err)
+	require.Equal(t, &pgproto3.ReadyForQuery{TxStatus: 'I'}, msg)
+}
