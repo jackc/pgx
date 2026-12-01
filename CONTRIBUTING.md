@@ -1,5 +1,15 @@
 # Contributing
 
+## Choosing Between an Issue and a PR
+
+In most cases, a clear bug report or feature request is more helpful than a PR. A PR is helpful when it saves the maintainer time. AI has made code very cheap. If all you did was ask an AI to fix a problem you encountered, please open an issue describing the problem. Include the prompt if it helps. Please skip PRs generated from open-ended prompts like "Find and fix a bug." Even a correct fix can cost more to review and maintain than the problem warrants.
+
+There are a few cases where a PR can provide value.
+
+* Tiny fixes that obviously are correct (e.g. spelling, punctuation, etc.)
+* Changes where you explored several approaches and can explain the tradeoffs and why you chose this one. If the choice is still open, an issue describing the options may be more useful.
+* Proofs of concept that make a feature request easier to understand, even if the implementation is only for discussion.
+
 ## Discuss Significant Changes
 
 Before you invest a significant amount of time on a change, please create a discussion or issue describing your
@@ -9,18 +19,6 @@ proposal. This will help to ensure your proposed change has a reasonable chance 
 
 Adding a dependency is a big deal. While on occasion a new dependency may be accepted, the default answer to any change
 that adds a dependency is no.
-
-## AI
-
-Using AI is acceptable (not that it can really be stopped) under one the following conditions.
-
-* AI was used, but you deeply understand the code and you can answer questions regarding your change. You are not going
-  to answer questions with "I don't know", AI did it. You are not going to "answer" questions by relaying them to your
-  agent. This is wasteful of the code reviewer's time.
-* AI was used to solve a problem without your deep understanding. This can still be a good starting point for a fix or
-  feature. But you need to clearly state that this is an AI proposal. You should include additional information such as
-  the AI used and what prompts were used. You should also be aware that large, complicated, or subtle changes may be
-  rejected simply because the reviewer is not confident in a change that no human understands.
 
 ## Development Environment Setup
 
