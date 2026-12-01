@@ -88,9 +88,19 @@ func (f *Frontend) DecodeRaw(frame []byte) (BackendMessage, error) {
 	if size != len(frame) {
 		return nil, fmt.Errorf("raw frame length is %d, want %d", len(frame), size)
 	}
-	msg, err := f.decodeBackend(frame[0], frame[5:])
-	if err == nil && f.tracer != nil {
-		f.tracer.traceMessage('B', int32(len(frame)), msg)
-	}
-	return msg, err
+	// The complete frame fits in the temporary reader. Matching minBufSize
+	// also keeps Next(0) from returning the borrowed frame to the buffer pool.
+	savedReader := *f.cr
+	savedBuffer := *savedReader.buf
+	savedType, savedBodyLen, savedPartial := f.msgType, f.bodyLen, f.partialMsg
+	defer func() {
+		*savedReader.buf = savedBuffer
+		*f.cr = savedReader
+		f.msgType, f.bodyLen, f.partialMsg = savedType, savedBodyLen, savedPartial
+	}()
+
+	*savedReader.buf = frame
+	*f.cr = chunkReader{buf: savedReader.buf, wp: len(frame), minBufSize: len(frame)}
+	f.partialMsg = false
+	return f.Receive()
 }

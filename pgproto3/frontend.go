@@ -67,7 +67,8 @@ type Frontend struct {
 // server enforces on inbound messages (PQ_LARGE_MESSAGE_LIMIT in src/include/libpq/libpq.h).
 // Use [Frontend.SetMaxBodyLen] to change or remove the limit.
 func NewFrontend(r io.Reader, w io.Writer) *Frontend {
-	return NewFrontendWithReadBufferSize(r, w, 0)
+	cr := newChunkReader(r, 0)
+	return &Frontend{cr: cr, w: w, maxBodyLen: maxMessageBodyLen}
 }
 
 // NewFrontendWithReadBufferSize creates a Frontend with the given initial read
@@ -343,16 +344,8 @@ func (f *Frontend) Receive() (BackendMessage, error) {
 
 	f.partialMsg = false
 
-	msg, err := f.decodeBackend(f.msgType, msgBody)
-	if err == nil && f.tracer != nil {
-		f.tracer.traceMessage('B', int32(5+len(msgBody)), msg)
-	}
-	return msg, err
-}
-
-func (f *Frontend) decodeBackend(msgType byte, msgBody []byte) (BackendMessage, error) {
 	var msg BackendMessage
-	switch msgType {
+	switch f.msgType {
 	case '1':
 		msg = &f.parseComplete
 	case '2':
@@ -406,12 +399,16 @@ func (f *Frontend) decodeBackend(msgType byte, msgBody []byte) (BackendMessage, 
 	case 'v':
 		msg = &f.negotiateProtocolVersion
 	default:
-		return nil, fmt.Errorf("unknown message type: %c", msgType)
+		return nil, fmt.Errorf("unknown message type: %c", f.msgType)
 	}
 
-	err := msg.Decode(msgBody)
+	err = msg.Decode(msgBody)
 	if err != nil {
 		return nil, err
+	}
+
+	if f.tracer != nil {
+		f.tracer.traceMessage('B', int32(5+len(msgBody)), msg)
 	}
 
 	return msg, nil
