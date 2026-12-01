@@ -886,15 +886,16 @@ func (scanPlanTextAnyToNumericScanner) Scan(src []byte, dst any) error {
 	// PostgreSQL accepts the special values case-insensitively. NaN does not
 	// allow a sign, while the infinity values accept "inf" or "infinity" with
 	// an optional sign.
-	if strings.EqualFold(string(src), "NaN") {
+	str := string(src)
+	if strings.EqualFold(str, "NaN") {
 		return scanner.ScanNumeric(Numeric{NaN: true, Valid: true})
 	}
 
-	if modifier, ok := parseNumericInfinityModifier(string(src)); ok {
+	if modifier, ok := parseNumericInfinityModifier(str); ok {
 		return scanner.ScanNumeric(Numeric{InfinityModifier: modifier, Valid: true})
 	}
 
-	num, exp, err := parseNumericString(string(src))
+	num, exp, err := parseNumericString(str)
 	if err != nil {
 		return err
 	}
