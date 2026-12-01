@@ -67,8 +67,14 @@ type Frontend struct {
 // server enforces on inbound messages (PQ_LARGE_MESSAGE_LIMIT in src/include/libpq/libpq.h).
 // Use [Frontend.SetMaxBodyLen] to change or remove the limit.
 func NewFrontend(r io.Reader, w io.Writer) *Frontend {
-	cr := newChunkReader(r, 0)
-	return &Frontend{cr: cr, w: w, maxBodyLen: maxMessageBodyLen}
+	return NewFrontendWithReadBufferSize(r, w, 0)
+}
+
+// NewFrontendWithReadBufferSize creates a Frontend with the given initial read
+// buffer size in bytes. The buffer can grow for larger messages. A nonpositive
+// size uses the same default as [NewFrontend].
+func NewFrontendWithReadBufferSize(r io.Reader, w io.Writer, size int) *Frontend {
+	return &Frontend{cr: newChunkReader(r, size), w: w, maxBodyLen: maxMessageBodyLen}
 }
 
 // Send sends a message to the backend (i.e. the server). The message is buffered until Flush is called. Any error
@@ -307,7 +313,8 @@ func translateEOFtoErrUnexpectedEOF(err error) error {
 	return err
 }
 
-// Receive receives a message from the backend. The returned message is only valid until the next call to Receive.
+// Receive receives a message from the backend. The returned message is only valid
+// until the next call to Receive, ReceiveRaw, ReceiveRawBatch, or DecodeRaw.
 func (f *Frontend) Receive() (BackendMessage, error) {
 	if !f.partialMsg {
 		header, err := f.cr.Next(5)
@@ -336,8 +343,16 @@ func (f *Frontend) Receive() (BackendMessage, error) {
 
 	f.partialMsg = false
 
+	msg, err := f.decodeBackend(f.msgType, msgBody)
+	if err == nil && f.tracer != nil {
+		f.tracer.traceMessage('B', int32(5+len(msgBody)), msg)
+	}
+	return msg, err
+}
+
+func (f *Frontend) decodeBackend(msgType byte, msgBody []byte) (BackendMessage, error) {
 	var msg BackendMessage
-	switch f.msgType {
+	switch msgType {
 	case '1':
 		msg = &f.parseComplete
 	case '2':
@@ -391,16 +406,12 @@ func (f *Frontend) Receive() (BackendMessage, error) {
 	case 'v':
 		msg = &f.negotiateProtocolVersion
 	default:
-		return nil, fmt.Errorf("unknown message type: %c", f.msgType)
+		return nil, fmt.Errorf("unknown message type: %c", msgType)
 	}
 
-	err = msg.Decode(msgBody)
+	err := msg.Decode(msgBody)
 	if err != nil {
 		return nil, err
-	}
-
-	if f.tracer != nil {
-		f.tracer.traceMessage('B', int32(5+len(msgBody)), msg)
 	}
 
 	return msg, nil
