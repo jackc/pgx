@@ -135,6 +135,9 @@ func (l LtreeCodec) DecodeDatabaseSQLValue(m *Map, oid uint32, format int16, src
 
 // DecodeValue returns src decoded into its default format.
 func (l LtreeCodec) DecodeValue(m *Map, oid uint32, format int16, src []byte) (any, error) {
+	if format == TextFormatCode {
+		return TextCodec(l).DecodeValue(m, oid, format, src)
+	}
 	if src == nil {
 		return nil, nil
 	}
