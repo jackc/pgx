@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"math/rand/v2"
 	"net"
 	"os"
 	"path/filepath"
@@ -118,7 +119,10 @@ type Config struct {
 	// accepted.
 	RequireAuth string
 
-	createdByParseConfig bool // Used to enforce created by ParseConfig rule.
+	createdByParseConfig bool   // Used to enforce created by ParseConfig rule.
+	parsedPassword       string // Password resolved during ParseConfigWithOptions.
+	parsedPasswordSet    bool
+	parsedFromPassfile   bool
 
 	// File-backed client certificates are installed only on connection-specific TLS
 	// configs, so callers can override Certificates or GetClientCertificate.
@@ -649,9 +653,10 @@ func ParseConfigWithOptions(connString string, options ParseConfigOptions) (*Con
 		passfile, err := pgpassfile.ReadPassfile(settings["passfile"])
 		if err == nil {
 			config.Password = lookupPassfilePassword(passfile, config.Host, config.Port, config.Database, config.User)
+			config.parsedFromPassfile = true
 			for _, fb := range config.Fallbacks {
 				fb.password = lookupPassfilePassword(passfile, fb.Host, fb.Port, config.Database, config.User)
-				fb.hasPassword = true
+				fb.hasPassword = fb.password != ""
 			}
 		}
 	}
@@ -724,7 +729,53 @@ func ParseConfigWithOptions(connString string, options ParseConfigOptions) (*Con
 		return nil, &ParseConfigError{ConnString: connString, msg: "invalid require_auth", err: err}
 	}
 
+	config.parsedPassword = config.Password
+	config.parsedPasswordSet = true
+
 	return config, nil
+}
+
+// RandomizeHostOrder randomizes the order of the primary host and Fallbacks while preserving
+// any per-host passwords resolved from a passfile.
+func (c *Config) RandomizeHostOrder() {
+	if len(c.Fallbacks) == 0 {
+		return
+	}
+
+	passwordOverridden := c.parsedPasswordSet && c.Password != c.parsedPassword
+	primaryFB := &FallbackConfig{
+		Host:      c.Host,
+		Port:      c.Port,
+		TLSConfig: c.TLSConfig,
+	}
+	if !passwordOverridden && c.Password != "" {
+		primaryFB.hasPassword = true
+		primaryFB.password = c.Password
+	}
+
+	newFallbacks := make([]*FallbackConfig, 0, len(c.Fallbacks)+1)
+	newFallbacks = append(newFallbacks, primaryFB)
+	newFallbacks = append(newFallbacks, c.Fallbacks...)
+
+	rand.Shuffle(len(newFallbacks), func(i, j int) {
+		newFallbacks[i], newFallbacks[j] = newFallbacks[j], newFallbacks[i]
+	})
+
+	newPrimary := newFallbacks[len(newFallbacks)-1]
+	c.Host = newPrimary.Host
+	c.Port = newPrimary.Port
+	c.TLSConfig = newPrimary.TLSConfig
+	if !passwordOverridden {
+		if newPrimary.hasPassword {
+			c.Password = newPrimary.password
+		} else if c.parsedFromPassfile {
+			c.Password = ""
+		}
+		if c.parsedPasswordSet {
+			c.parsedPassword = c.Password
+		}
+	}
+	c.Fallbacks = newFallbacks[:len(newFallbacks)-1]
 }
 
 func lookupPassfilePassword(passfile *pgpassfile.Passfile, host string, port uint16, database, user string) string {

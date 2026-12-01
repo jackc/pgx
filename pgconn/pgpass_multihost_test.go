@@ -18,7 +18,7 @@ import (
 )
 
 func TestParseConfigPgpassPerHostFallback(t *testing.T) {
-	t.Parallel()
+	clearPgEnvvars(t)
 
 	passfilePath := filepath.ToSlash(filepath.Join(t.TempDir(), "pgpass"))
 	passfileBody := "" +
@@ -208,5 +208,85 @@ func TestParseConfigPgpassPerHostFallback(t *testing.T) {
 		require.NoError(t, conn.Close(context.Background()))
 		require.NoError(t, <-done)
 		assert.Equal(t, wantDigest, gotDigest)
+	})
+
+	t.Run("post-ParseConfig password override preserved on fallback retries with readable passfile", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			connStr  string
+			failAddr string
+		}{
+			{
+				name:     "unmatched single host with sslmode=prefer",
+				connStr:  fmt.Sprintf("host=no-entry dbname=app user=app sslmode=prefer passfile=%s", passfilePath),
+				failAddr: "no-entry:5432",
+			},
+			{
+				name:     "matched multi-host with passfile",
+				connStr:  fmt.Sprintf("host=db-primary,db-replica dbname=app user=app sslmode=disable passfile=%s", passfilePath),
+				failAddr: "db-primary:5432",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg, err := pgconn.ParseConfig(tc.connStr)
+				require.NoError(t, err)
+				cfg = cfg.Copy()
+				cfg.Password = "before-connect-token"
+				cfg.LookupFunc = func(_ context.Context, host string) ([]string, error) {
+					return []string{host}, nil
+				}
+
+				attempts := 0
+				var gotPassword string
+				done := make(chan error, 1)
+				cfg.DialFunc = func(_ context.Context, _ string, address string) (net.Conn, error) {
+					attempts++
+					if attempts == 1 && address == tc.failAddr {
+						return nil, errors.New("first dial refused")
+					}
+					server, client := net.Pipe()
+					go func() {
+						defer server.Close()
+						b := pgproto3.NewBackend(server, server)
+						if _, err := b.ReceiveStartupMessage(); err != nil {
+							done <- err
+							return
+						}
+						b.Send(&pgproto3.AuthenticationCleartextPassword{})
+						if err := b.Flush(); err != nil {
+							done <- err
+							return
+						}
+						msg, err := b.Receive()
+						if err != nil {
+							done <- err
+							return
+						}
+						pwMsg, ok := msg.(*pgproto3.PasswordMessage)
+						if !ok {
+							done <- fmt.Errorf("expected PasswordMessage, got %T", msg)
+							return
+						}
+						gotPassword = pwMsg.Password
+						b.Send(&pgproto3.AuthenticationOk{})
+						b.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
+						if err := b.Flush(); err != nil {
+							done <- err
+							return
+						}
+						_, _ = b.Receive()
+						done <- nil
+					}()
+					return client, nil
+				}
+
+				conn, err := pgconn.ConnectConfig(context.Background(), cfg)
+				require.NoError(t, err)
+				require.NoError(t, conn.Close(context.Background()))
+				require.NoError(t, <-done)
+				assert.Equal(t, 2, attempts)
+				assert.Equal(t, "before-connect-token", gotPassword)
+			})
+		}
 	})
 }

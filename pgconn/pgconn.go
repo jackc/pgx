@@ -203,11 +203,16 @@ func buildConnectOneConfigs(ctx context.Context, config *Config) ([]*connectOneC
 	var configs []*connectOneConfig
 
 	var allErrors []error
+	passwordOverridden := config.parsedPasswordSet && config.Password != config.parsedPassword
 
 	for _, fb := range fallbackConfigs {
 		password := config.Password
-		if fb.hasPassword {
-			password = fb.password
+		if !passwordOverridden {
+			if fb.hasPassword {
+				password = fb.password
+			} else if config.parsedFromPassfile {
+				password = ""
+			}
 		}
 		// skip resolve for unix sockets
 		if isAbsolutePath(fb.Host) {

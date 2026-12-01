@@ -86,7 +86,6 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"math/rand/v2"
 	"reflect"
 	"slices"
 	"strconv"
@@ -182,26 +181,7 @@ func OptionResetSession(rs func(context.Context, *pgx.Conn) error) OptionOpenDB 
 // CockroachDB. If you use this you likely should set https://golang.org/pkg/database/sql/#DB.SetConnMaxLifetime as well
 // to ensure that connections are periodically rebalanced across your nodes.
 func RandomizeHostOrderFunc(ctx context.Context, connConfig *pgx.ConnConfig) error {
-	if len(connConfig.Fallbacks) == 0 {
-		return nil
-	}
-
-	newFallbacks := append([]*pgconn.FallbackConfig{{
-		Host:      connConfig.Host,
-		Port:      connConfig.Port,
-		TLSConfig: connConfig.TLSConfig,
-	}}, connConfig.Fallbacks...)
-
-	rand.Shuffle(len(newFallbacks), func(i, j int) {
-		newFallbacks[i], newFallbacks[j] = newFallbacks[j], newFallbacks[i]
-	})
-
-	// Use the one that sorted last as the primary and keep the rest as the fallbacks
-	newPrimary := newFallbacks[len(newFallbacks)-1]
-	connConfig.Host = newPrimary.Host
-	connConfig.Port = newPrimary.Port
-	connConfig.TLSConfig = newPrimary.TLSConfig
-	connConfig.Fallbacks = newFallbacks[:len(newFallbacks)-1]
+	connConfig.RandomizeHostOrder()
 	return nil
 }
 

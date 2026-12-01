@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net"
 	"os"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"strconv"
@@ -21,6 +23,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgproto3"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jackc/pgx/v5/stdlib"
@@ -1283,6 +1286,92 @@ func TestRandomizeHostOrderFunc(t *testing.T) {
 	}
 
 	require.Fail(t, "did not get all hosts as primaries after many randomizations")
+}
+
+func TestRandomizeHostOrderFuncPreservesPerHostPasswords(t *testing.T) {
+	for _, env := range []string{"PGHOST", "PGPORT", "PGDATABASE", "PGUSER", "PGPASSWORD", "PGSSLMODE"} {
+		t.Setenv(env, "")
+	}
+
+	passfilePath := filepath.ToSlash(filepath.Join(t.TempDir(), "pgpass"))
+	passfileBody := "" +
+		"host1:5432:app:app:secret-host1\n" +
+		"host2:5432:app:app:secret-host2\n"
+	require.NoError(t, os.WriteFile(passfilePath, []byte(passfileBody), 0o600))
+
+	config, err := pgx.ParseConfig(fmt.Sprintf("host=host1,host2 dbname=app user=app sslmode=disable passfile=%s", passfilePath))
+	require.NoError(t, err)
+
+	var promotedConfig *pgx.ConnConfig
+	for range 10_000 {
+		connCopy := config.Copy()
+		require.NoError(t, stdlib.RandomizeHostOrderFunc(context.Background(), connCopy))
+		if connCopy.Host == "host2" {
+			promotedConfig = connCopy
+			break
+		}
+	}
+	require.NotNil(t, promotedConfig, "host2 was never promoted to primary")
+	require.Equal(t, "secret-host2", promotedConfig.Password)
+
+	dialWithHost := func(t *testing.T, base *pgx.ConnConfig, rejectAddr string) string {
+		t.Helper()
+		cfg := base.Copy()
+		cfg.LookupFunc = func(_ context.Context, host string) ([]string, error) {
+			return []string{host}, nil
+		}
+		var gotPassword string
+		done := make(chan error, 1)
+		cfg.DialFunc = func(_ context.Context, _ string, address string) (net.Conn, error) {
+			if address == rejectAddr {
+				return nil, errors.New("dial refused")
+			}
+			server, client := net.Pipe()
+			go func() {
+				defer server.Close()
+				b := pgproto3.NewBackend(server, server)
+				if _, err := b.ReceiveStartupMessage(); err != nil {
+					done <- err
+					return
+				}
+				b.Send(&pgproto3.AuthenticationCleartextPassword{})
+				if err := b.Flush(); err != nil {
+					done <- err
+					return
+				}
+				msg, err := b.Receive()
+				if err != nil {
+					done <- err
+					return
+				}
+				pwMsg, ok := msg.(*pgproto3.PasswordMessage)
+				if !ok {
+					done <- fmt.Errorf("expected PasswordMessage, got %T", msg)
+					return
+				}
+				gotPassword = pwMsg.Password
+				b.Send(&pgproto3.AuthenticationOk{})
+				b.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
+				if err := b.Flush(); err != nil {
+					done <- err
+					return
+				}
+				_, _ = b.Receive()
+				done <- nil
+			}()
+			return client, nil
+		}
+		conn, err := pgconn.ConnectConfig(context.Background(), &cfg.Config)
+		require.NoError(t, err)
+		require.NoError(t, conn.Close(context.Background()))
+		require.NoError(t, <-done)
+		return gotPassword
+	}
+
+	// Primary attempt against promoted host2 must send host2's password.
+	require.Equal(t, "secret-host2", dialWithHost(t, promotedConfig, ""))
+	// Fallback attempt against demoted host1 must send host1's password.
+	require.Equal(t, "secret-host1", dialWithHost(t, promotedConfig, "host2:5432"))
 }
 
 func TestResetSessionHookCalled(t *testing.T) {
