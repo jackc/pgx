@@ -86,17 +86,33 @@ func osUserSettings() map[string]string {
 	return settings
 }
 
+// defaultSocketDirs are the Unix socket directories libpq may use as its default socket directory, in
+// the order pgx probes them. The default socket directory is compiled into libpq; since pgx does not
+// have access to that default it checks the existence of these common locations.
+var defaultSocketDirs = []string{
+	"/var/run/postgresql", // Debian
+	"/private/tmp",        // OSX - homebrew
+	"/tmp",                // standard PostgreSQL
+}
+
+// isDefaultSocketDir reports whether path is one of the socket directories libpq may use as its default.
+// A Unix-domain socket connection to one of these directories matches the "localhost" .pgpass entry, per
+// https://www.postgresql.org/docs/current/libpq-pgpass.html; an explicit socket directory elsewhere is
+// matched by path.
+func isDefaultSocketDir(path string) bool {
+	for _, dir := range defaultSocketDirs {
+		if path == dir {
+			return true
+		}
+	}
+	return false
+}
+
 // defaultHost attempts to mimic libpq's default host. libpq uses the default unix socket location on *nix and localhost
 // on Windows. The default socket location is compiled into libpq. Since pgx does not have access to that default it
 // checks the existence of common locations.
 func defaultHost() string {
-	candidatePaths := []string{
-		"/var/run/postgresql", // Debian
-		"/private/tmp",        // OSX - homebrew
-		"/tmp",                // standard PostgreSQL
-	}
-
-	for _, path := range candidatePaths {
+	for _, path := range defaultSocketDirs {
 		if _, err := os.Stat(path); err == nil {
 			return path
 		}

@@ -186,8 +186,10 @@ func ConnectConfig(ctx context.Context, config *Config) (*PgConn, error) {
 // this host is authoritative, even when empty: a missing entry means this host has no password. Otherwise an
 // explicitly set password is used, and when there is none the password is inherited from Config.Password as it
 // stands at connect time, so a password set in the connection string or refreshed after parsing (e.g. in
-// BeforeConnect) applies. When Config.Password is itself another host's .pgpass entry there is no shared password
-// to inherit, so an empty password is used.
+// BeforeConnect) applies. When Config.Password still holds the .pgpass entry resolved for the primary host
+// there is no shared password to inherit, so an empty password is used. When Config.Password was replaced
+// after parsing, it is a shared password now: the flag still describes the value originally parsed, so the
+// current value is compared against the remembered entry to tell the two apart.
 //
 // A fallback for the same host and port as the primary is the primary host itself (e.g. the sslmode=prefer
 // plaintext retry), so it follows Config.Password as it stands at connect time, just like the primary: a .pgpass
@@ -203,7 +205,7 @@ func passwordFor(fb *FallbackConfig, config *Config) string {
 	if fb.passwordFromPassfile {
 		return fb.Password
 	}
-	if config.passwordFromPassfile {
+	if config.passwordFromPassfile && config.Password == config.passfilePassword {
 		return ""
 	}
 	return config.Password
@@ -239,6 +241,7 @@ func buildConnectOneConfigs(ctx context.Context, config *Config) ([]*connectOneC
 				originalHostname: fb.Host,
 				tlsConfig:        fb.TLSConfig,
 				password:         passwordFor(fb, config),
+				fallback:         fb,
 			})
 
 			continue
@@ -264,6 +267,7 @@ func buildConnectOneConfigs(ctx context.Context, config *Config) ([]*connectOneC
 					originalHostname: fb.Host,
 					tlsConfig:        fb.TLSConfig,
 					password:         passwordFor(fb, config),
+					fallback:         fb,
 				})
 			} else {
 				network, address := NetworkAddress(ip, fb.Port)
@@ -273,6 +277,7 @@ func buildConnectOneConfigs(ctx context.Context, config *Config) ([]*connectOneC
 					originalHostname: fb.Host,
 					tlsConfig:        fb.TLSConfig,
 					password:         passwordFor(fb, config),
+					fallback:         fb,
 				})
 			}
 		}
@@ -417,6 +422,11 @@ func connectOne(ctx context.Context, config *Config, connectConfig *connectOneCo
 			return nil, newPerDialConnectError("AfterNetConnect failed", err)
 		}
 	}
+
+	// Resolve the password for this host again now that AfterNetConnect has run: a hook that replaces
+	// Config.Password (e.g. a credential refresh) must apply to hosts that inherit it, while a host with
+	// its own .pgpass entry keeps it. Resolving again here is a no-op when nothing changed.
+	connectConfig.password = passwordFor(connectConfig.fallback, config)
 
 	// Use a deadline-only watcher during connect. The application-supplied
 	// BuildContextWatcherHandler may read *PgConn fields (e.g.

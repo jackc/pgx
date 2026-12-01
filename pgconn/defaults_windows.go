@@ -115,3 +115,9 @@ func osUserSettings() map[string]string {
 func defaultHost() string {
 	return "localhost"
 }
+
+// isDefaultSocketDir reports whether path is one of the socket directories libpq may use as its default.
+// Windows has no Unix socket directories, so no path qualifies.
+func isDefaultSocketDir(path string) bool {
+	return false
+}

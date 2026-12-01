@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"net"
 	"os"
 	"path/filepath"
@@ -366,4 +369,78 @@ func TestBuildConnectOneConfigsPasswordInheritance(t *testing.T) {
 		assert.Equal(t, "db-primary", configs[1].originalHostname)
 		assert.Equal(t, "primary-secret", configs[1].password)
 	})
+
+	t.Run("unmatched fallback inherits refreshed password when pgpass matches only the primary", func(t *testing.T) {
+		t.Parallel()
+
+		tfName := filepath.Join(t.TempDir(), "pgpass")
+		err := os.WriteFile(tfName, []byte("db-primary:5432:app:app:primary-secret\n"), 0o600)
+		require.NoError(t, err)
+
+		// The .pgpass file matches only the primary host, so Config.Password holds the primary's
+		// entry at parse time. A password refreshed after parsing (e.g. in BeforeConnect) replaces
+		// it: the primary uses the replacement, and a fallback with no entry of its own must inherit
+		// the replacement too — the flag still describes the value originally parsed, not the value
+		// Config.Password holds now.
+		// Escape backslashes in the path for the keyword/value parser: on Windows the
+		// temp path contains them and each would otherwise escape the next character.
+		config, err := ParseConfig(fmt.Sprintf("host=db-primary,db-replica dbname=app user=app sslmode=disable passfile=%s", strings.ReplaceAll(tfName, "\\", "\\\\")))
+		require.NoError(t, err)
+		config.Password = "refreshed-password"
+		config.LookupFunc = resolveLocalhost
+
+		configs, errs := buildConnectOneConfigs(context.Background(), config)
+		require.Empty(t, errs)
+		require.Len(t, configs, 2)
+		assert.Equal(t, "refreshed-password", configs[0].password)
+		assert.Equal(t, "refreshed-password", configs[1].password)
+	})
+
+	t.Run("passwordless fallback appended after shuffle does not inherit promoted pgpass entry", func(t *testing.T) {
+		t.Parallel()
+
+		tfName := filepath.Join(t.TempDir(), "pgpass")
+		err := os.WriteFile(tfName, []byte("db-replica:5432:app:app:replica-secret\n"), 0o600)
+		require.NoError(t, err)
+
+		// The state RandomizeHostOrderFunc leaves behind when it promotes the only host with a
+		// .pgpass entry: Config.Password holds that host's entry and is marked as passfile-derived.
+		// A fallback appended after the shuffle, with no password of its own, must not inherit the
+		// promoted host's credential.
+		// Escape backslashes in the path for the keyword/value parser: on Windows the
+		// temp path contains them and each would otherwise escape the next character.
+		config, err := ParseConfig(fmt.Sprintf("host=db-replica dbname=app user=app sslmode=disable passfile=%s", strings.ReplaceAll(tfName, "\\", "\\\\")))
+		require.NoError(t, err)
+		require.Equal(t, "replica-secret", config.Password)
+		require.True(t, config.passwordFromPassfile)
+		config.Fallbacks = append(config.Fallbacks, &FallbackConfig{Host: "db-other", Port: 5432})
+		config.LookupFunc = resolveLocalhost
+
+		configs, errs := buildConnectOneConfigs(context.Background(), config)
+		require.Empty(t, errs)
+		require.Len(t, configs, 2)
+		assert.Equal(t, "replica-secret", configs[0].password)
+		assert.Equal(t, "", configs[1].password)
+	})
+}
+
+// TestParseConfigDocCommentStaysAttached pins the #2708 sixth-round review: the helper
+// findPassfilePassword must not sit between ParseConfig's doc comment and ParseConfig, or
+// go doc prints only the signature and the connection-string reference is lost.
+func TestParseConfigDocCommentStaysAttached(t *testing.T) {
+	t.Parallel()
+
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "config.go", nil, parser.ParseComments)
+	require.NoError(t, err)
+	for _, decl := range f.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Name.Name != "ParseConfig" {
+			continue
+		}
+		require.NotNil(t, fn.Doc, "ParseConfig must keep its doc comment attached")
+		assert.Contains(t, fn.Doc.Text(), "connection string")
+		return
+	}
+	t.Fatal("ParseConfig not found in config.go")
 }

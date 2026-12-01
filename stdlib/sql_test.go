@@ -1637,6 +1637,40 @@ func TestRandomizeHostOrderFuncPreservesEmptyPasswordsOnPromotion(t *testing.T) 
 	}
 }
 
+// TestRandomizeHostOrderFuncPromotesPassfilePasswordWithItsSource covers the #2708 sixth-round
+// review: when only the second host has a .pgpass entry and the shuffle promotes it, the password
+// and its source must move together. If Config.Password takes the promoted host's entry while the
+// passfile flag stays false, a passwordless fallback appended after the shuffle would inherit the
+// promoted host's credential.
+func TestRandomizeHostOrderFuncPromotesPassfilePasswordWithItsSource(t *testing.T) {
+	clearPgEnvvars(t)
+
+	tfName := filepath.Join(t.TempDir(), "pgpass")
+	err := os.WriteFile(tfName, []byte("host2:5432:db:user:secret2\n"), 0o600)
+	require.NoError(t, err)
+
+	// Escape backslashes in the path for the keyword/value parser: on Windows the
+	// temp path contains them and each would otherwise escape the next character.
+	config, err := pgx.ParseConfig(fmt.Sprintf("host=host1,host2 dbname=db user=user sslmode=disable passfile=%s", strings.ReplaceAll(tfName, "\\", "\\\\")))
+	require.NoError(t, err)
+	require.Equal(t, "", config.Password)
+
+	sawHost2Primary := false
+	for range 100 {
+		connCopy := *config
+		require.NoError(t, stdlib.RandomizeHostOrderFunc(context.Background(), &connCopy))
+
+		if connCopy.Host == "host2" {
+			sawHost2Primary = true
+			assert.Equal(t, "secret2", connCopy.Password)
+			// The password moved, so its source must have moved with it: the config password
+			// is host2's .pgpass entry, not a shared password.
+			assert.True(t, connCopy.PrimaryFallback().PasswordFromPassfile(), "promoted host's .pgpass entry must stay marked as passfile-derived")
+		}
+	}
+	require.True(t, sawHost2Primary, "host2 was never primary")
+}
+
 func TestResetSessionHookCalled(t *testing.T) {
 	var mockCalled bool
 

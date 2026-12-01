@@ -1421,6 +1421,34 @@ func TestParseConfigReadsPgPassfilePerHost(t *testing.T) {
 	}
 }
 
+func TestParseConfigReadsPgPassfileForUnixSocketDir(t *testing.T) {
+	skipOnWindows(t)
+	clearPgEnvvars(t)
+
+	tfName := filepath.Join(t.TempDir(), "config")
+	err := os.WriteFile(tfName, []byte("/custom/sock:5432:app:app:custom-sock-secret\nlocalhost:5432:app:app:localhost-secret\n"), 0o600)
+	require.NoError(t, err)
+
+	// An explicit socket directory is matched by path: the /custom/sock entry is its own
+	// credential, not the localhost entry. libpq searches localhost only when the connection
+	// is a Unix-domain socket connection and the host matches libpq's default socket directory.
+	config, err := pgconn.ParseConfig(fmt.Sprintf("host=/custom/sock dbname=app user=app sslmode=disable passfile=%s", tfName))
+	require.NoError(t, err)
+	assert.Equal(t, "custom-sock-secret", config.Password)
+
+	// With no entry for the socket directory, the localhost entry must not leak into it.
+	err = os.WriteFile(tfName, []byte("localhost:5432:app:app:localhost-secret\n"), 0o600)
+	require.NoError(t, err)
+	config, err = pgconn.ParseConfig(fmt.Sprintf("host=/custom/sock dbname=app user=app sslmode=disable passfile=%s", tfName))
+	require.NoError(t, err)
+	assert.Equal(t, "", config.Password)
+
+	// A socket directory libpq treats as its default still resolves through localhost.
+	config, err = pgconn.ParseConfig(fmt.Sprintf("host=/tmp dbname=app user=app sslmode=disable passfile=%s", tfName))
+	require.NoError(t, err)
+	assert.Equal(t, "localhost-secret", config.Password)
+}
+
 func TestParseConfigPreferPlaintextFallbackDoesNotResolvePgPassfile(t *testing.T) {
 	skipOnWindows(t)
 	clearPgEnvvars(t)

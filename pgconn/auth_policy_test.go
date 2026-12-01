@@ -236,6 +236,49 @@ func TestConnectFallbackSendsRefreshedPassword(t *testing.T) {
 	})
 }
 
+// TestConnectAfterNetConnectRefreshesPassword covers the #2708 sixth-round review: a hook that
+// replaces Config.Password in AfterNetConnect runs after the password was resolved for dialing,
+// so a host that inherits Config.Password must be sent the refreshed value, not the snapshot.
+func TestConnectAfterNetConnectRefreshesPassword(t *testing.T) {
+	resolveLocalhost := func(ctx context.Context, host string) ([]string, error) {
+		return []string{"127.0.0.1"}, nil
+	}
+
+	t.Run("refresh applies to inheriting fallback", func(t *testing.T) {
+		config, err := ParseConfig("host=primary.example.com,fallback.example.com user=app password=old-password sslmode=disable")
+		require.NoError(t, err)
+		config.LookupFunc = resolveLocalhost
+		config.AfterNetConnect = func(ctx context.Context, cfg *Config, conn net.Conn) (net.Conn, error) {
+			cfg.Password = "after-net-connect-password"
+			return conn, nil
+		}
+
+		sent, err := connectWithFailingFirstAttempt(t, config)
+		require.NoError(t, err)
+		assert.Equal(t, "after-net-connect-password", sent)
+	})
+
+	t.Run("refresh does not override a host pgpass entry", func(t *testing.T) {
+		tfName := filepath.Join(t.TempDir(), "pgpass")
+		err := os.WriteFile(tfName, []byte("fallback.example.com:5432:app:app:fallback-secret\n"), 0o600)
+		require.NoError(t, err)
+
+		// The fallback host has its own .pgpass entry, so it keeps it even though the hook replaces
+		// Config.Password.
+		config, err := ParseConfig(fmt.Sprintf("host=primary.example.com,fallback.example.com dbname=app user=app sslmode=disable passfile=%s", strings.ReplaceAll(tfName, "\\", "\\\\")))
+		require.NoError(t, err)
+		config.LookupFunc = resolveLocalhost
+		config.AfterNetConnect = func(ctx context.Context, cfg *Config, conn net.Conn) (net.Conn, error) {
+			cfg.Password = "after-net-connect-password"
+			return conn, nil
+		}
+
+		sent, err := connectWithFailingFirstAttempt(t, config)
+		require.NoError(t, err)
+		assert.Equal(t, "fallback-secret", sent)
+	})
+}
+
 func TestConnectRequireAuthCompletion(t *testing.T) {
 	for _, policy := range []string{"scram-sha-256", "password", "!none", "", "none", "scram-sha-256,none", "!password"} {
 		for _, authOK := range []bool{false, true} {

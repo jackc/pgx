@@ -128,6 +128,13 @@ type Config struct {
 	// ParseConfig. In that case Password is the primary host's entry, not a password shared by every host, so a
 	// host without its own password must not inherit it. See FallbackConfig.passwordFromPassfile.
 	passwordFromPassfile bool
+
+	// passfilePassword is the password Password held when it became a .pgpass entry for the primary host:
+	// the entry ParseConfig resolved, or the entry a reordered host promoted into Config.Password. Password
+	// may have been replaced since (e.g. by a credential refresh in BeforeConnect); comparing the two tells
+	// a later override apart from the original entry, so an unmatched host inherits a refreshed password
+	// instead of being left with an empty one.
+	passfilePassword string
 }
 
 // defaultPort is the port used when neither the connection string, the environment, nor the
@@ -276,6 +283,20 @@ func (c *Config) PrimaryFallback() *FallbackConfig {
 	return fb
 }
 
+// SetPassword sets Password to password, recording whether it was resolved from a .pgpass entry for the
+// primary host. It is used when hosts are reordered, so the password and its source move together: a .pgpass
+// entry promoted into Config.Password stays marked as passfile-derived (and is remembered, so a later
+// override can be told apart from it), while any other password is recorded as a shared password.
+func (c *Config) SetPassword(password string, fromPassfile bool) {
+	c.Password = password
+	c.passwordFromPassfile = fromPassfile
+	if fromPassfile {
+		c.passfilePassword = password
+	} else {
+		c.passfilePassword = ""
+	}
+}
+
 // connectOneConfig is the configuration for a single attempt to connect to a single host.
 type connectOneConfig struct {
 	network          string
@@ -283,6 +304,9 @@ type connectOneConfig struct {
 	originalHostname string      // original hostname before resolving
 	tlsConfig        *tls.Config // nil disables TLS
 	password         string      // password for originalHostname
+	// fallback is the FallbackConfig the password was resolved from. It is kept so the password can be
+	// resolved again after AfterNetConnect runs, when a hook may have replaced Config.Password.
+	fallback *FallbackConfig
 }
 
 // isAbsolutePath checks if the provided value is an absolute path either
@@ -421,7 +445,11 @@ func NetworkAddress(host string, port uint16) (network, address string) {
 //   - servicefile.
 //     libpq only reads servicefile from the PGSERVICEFILE environment variable. ParseConfig accepts servicefile as a
 //     part of the connection string.
-//
+func ParseConfig(connString string) (*Config, error) {
+	var parseConfigOptions ParseConfigOptions
+	return ParseConfigWithOptions(connString, parseConfigOptions)
+}
+
 // findPassfilePassword returns the password from the first .pgpass entry matching host, port,
 // database and username, and whether such an entry exists. It mirrors pgpassfile.FindPassword's
 // matching (including "*" wildcards), but FindPassword alone cannot tell a missing entry from
@@ -439,11 +467,6 @@ func findPassfilePassword(passfile *pgpassfile.Passfile, host string, port int, 
 		}
 	}
 	return "", false
-}
-
-func ParseConfig(connString string) (*Config, error) {
-	var parseConfigOptions ParseConfigOptions
-	return ParseConfigWithOptions(connString, parseConfigOptions)
 }
 
 // ParseConfigWithOptions builds a *Config from connString and options with similar behavior to the PostgreSQL standard
@@ -740,7 +763,10 @@ func ParseConfigWithOptions(connString string, options ParseConfigOptions) (*Con
 					continue
 				}
 				host := fb.Host
-				if network, _ := NetworkAddress(fb.Host, fb.Port); network == "unix" {
+				// A Unix-domain socket connection matches the "localhost" .pgpass entry only when the
+				// socket directory is libpq's default socket directory; an explicit socket directory
+				// is matched by path. See https://www.postgresql.org/docs/current/libpq-pgpass.html.
+				if network, _ := NetworkAddress(fb.Host, fb.Port); network == "unix" && isDefaultSocketDir(fb.Host) {
 					host = "localhost"
 				}
 				if password, ok := findPassfilePassword(passfile, host, int(fb.Port), config.Database, config.User); ok {
@@ -754,6 +780,7 @@ func ParseConfigWithOptions(connString string, options ParseConfigOptions) (*Con
 			if fallbacks[0].passwordFromPassfile {
 				config.Password = fallbacks[0].Password
 				config.passwordFromPassfile = true
+				config.passfilePassword = fallbacks[0].Password
 			}
 		}
 	}

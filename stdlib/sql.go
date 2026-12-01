@@ -264,7 +264,10 @@ func RandomizeHostOrderFunc(ctx context.Context, connConfig *pgx.ConnConfig) err
 					}
 				}
 			}
-			connConfig.Password = newPrimary.Password
+			// The password and its source move together: a .pgpass entry promoted into Config.Password
+			// stays marked as passfile-derived, so a passwordless fallback appended after the shuffle
+			// does not inherit the promoted host's credential.
+			connConfig.SetPassword(newPrimary.Password, newPrimary.PasswordFromPassfile())
 		}
 	}
 	connConfig.Fallbacks = newFallbacks[:len(newFallbacks)-1]
