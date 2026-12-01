@@ -240,6 +240,10 @@ func TestConnectFallbackSendsRefreshedPassword(t *testing.T) {
 // replaces Config.Password in AfterNetConnect runs after the password was resolved for dialing,
 // so a host that inherits Config.Password must be sent the refreshed value, not the snapshot.
 func TestConnectAfterNetConnectRefreshesPassword(t *testing.T) {
+	// PGPASSWORD would make ParseConfig skip the passfile entirely (seventh-round review),
+	// so clear it before parsing, as the other passfile tests do.
+	clearPgEnvvars(t)
+
 	resolveLocalhost := func(ctx context.Context, host string) ([]string, error) {
 		return []string{"127.0.0.1"}, nil
 	}
@@ -254,6 +258,47 @@ func TestConnectAfterNetConnectRefreshesPassword(t *testing.T) {
 		}
 
 		sent, err := connectWithFailingFirstAttempt(t, config)
+		require.NoError(t, err)
+		assert.Equal(t, "after-net-connect-password", sent)
+	})
+
+	t.Run("refresh applies to primary on first attempt", func(t *testing.T) {
+		// Seventh-round review: the existing subtests fail the first attempt and only
+		// observe what a fallback sends. With an explicitly set password the synthetic
+		// primary FallbackConfig carries a copy of Config.Password, so after AfterNetConnect
+		// replaces it the primary must still be sent the refreshed value, not the copy.
+		// sslmode=disable so the single attempt is the primary itself.
+		config, err := ParseConfig("host=primary.example.com user=app password=<redacted> sslmode=disable")
+		require.NoError(t, err)
+		config.LookupFunc = resolveLocalhost
+		config.AfterNetConnect = func(ctx context.Context, cfg *Config, conn net.Conn) (net.Conn, error) {
+			cfg.Password = "after-net-connect-password"
+			return conn, nil
+		}
+
+		var sent string
+		err = connectAuthTest(t, config, func(b *pgproto3.Backend) error {
+			b.Send(&pgproto3.AuthenticationCleartextPassword{})
+			if err := b.Flush(); err != nil {
+				return err
+			}
+			msg, err := b.Receive()
+			if err != nil {
+				return err
+			}
+			pwMsg, ok := msg.(*pgproto3.PasswordMessage)
+			if !ok {
+				return fmt.Errorf("expected PasswordMessage, got %T", msg)
+			}
+			sent = pwMsg.Password
+			b.Send(&pgproto3.AuthenticationOk{})
+			b.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
+			if err := b.Flush(); err != nil {
+				return err
+			}
+			_, _ = b.Receive()
+			return nil
+		})
 		require.NoError(t, err)
 		assert.Equal(t, "after-net-connect-password", sent)
 	})

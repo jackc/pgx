@@ -95,17 +95,13 @@ var defaultSocketDirs = []string{
 	"/tmp",                // standard PostgreSQL
 }
 
-// isDefaultSocketDir reports whether path is one of the socket directories libpq may use as its default.
-// A Unix-domain socket connection to one of these directories matches the "localhost" .pgpass entry, per
-// https://www.postgresql.org/docs/current/libpq-pgpass.html; an explicit socket directory elsewhere is
-// matched by path.
+// isDefaultSocketDir reports whether path is the socket directory pgx selected as libpq's default.
+// Only that directory matches the "localhost" .pgpass entry, per
+// https://www.postgresql.org/docs/current/libpq-pgpass.html; another candidate directory pgx probed
+// but did not select is an explicit socket directory and is matched by path. When pgx selected no
+// socket directory (its default host is "localhost"), no path qualifies.
 func isDefaultSocketDir(path string) bool {
-	for _, dir := range defaultSocketDirs {
-		if path == dir {
-			return true
-		}
-	}
-	return false
+	return path == defaultHost()
 }
 
 // defaultHost attempts to mimic libpq's default host. libpq uses the default unix socket location on *nix and localhost

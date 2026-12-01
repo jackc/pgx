@@ -215,14 +215,19 @@ func passwordFor(fb *FallbackConfig, config *Config) string {
 // slice of successfully resolved connectOneConfigs and a slice of errors. It is possible for both slices to contain
 // values if some hosts were successfully resolved and others were not.
 func buildConnectOneConfigs(ctx context.Context, config *Config) ([]*connectOneConfig, []error) {
-	// Simplify usage by treating primary config and fallbacks the same.
+	// Simplify usage by treating primary config and fallbacks the same. The primary host is
+	// represented by a synthetic FallbackConfig that carries no password of its own: it follows
+	// Config.Password as it stands at connect time. Copying the parsed password here would pin
+	// the primary to the value ParseConfig resolved, so a hook that replaces Config.Password in
+	// AfterNetConnect (e.g. a credential refresh) would not apply to the primary's
+	// authentication. A real fallback for the same host and port (e.g. the sslmode=prefer
+	// plaintext retry) is different: it may carry an explicit password of its own, which
+	// passwordFor keeps.
 	fallbackConfigs := []*FallbackConfig{
 		{
-			Host:                 config.Host,
-			Port:                 config.Port,
-			TLSConfig:            config.TLSConfig,
-			Password:             config.Password,
-			passwordFromPassfile: config.passwordFromPassfile,
+			Host:      config.Host,
+			Port:      config.Port,
+			TLSConfig: config.TLSConfig,
 		},
 	}
 	fallbackConfigs = append(fallbackConfigs, config.Fallbacks...)

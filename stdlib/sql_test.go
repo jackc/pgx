@@ -1671,6 +1671,44 @@ func TestRandomizeHostOrderFuncPromotesPassfilePasswordWithItsSource(t *testing.
 	require.True(t, sawHost2Primary, "host2 was never primary")
 }
 
+// TestRandomizeHostOrderFuncPreservesRefreshedPasswordOnPromotion covers the #2708 seventh-round
+// review: when .pgpass matches only the primary and Config.Password is refreshed after parsing,
+// promoting a replica with no entry of its own must not drop the refreshed password. The replica
+// has no password of its own, so it inherits the shared refreshed password; the demoted primary
+// keeps following the password as it stands and must not revert to its stale entry.
+func TestRandomizeHostOrderFuncPreservesRefreshedPasswordOnPromotion(t *testing.T) {
+	clearPgEnvvars(t)
+
+	tfName := filepath.Join(t.TempDir(), "pgpass")
+	err := os.WriteFile(tfName, []byte("host1:5432:db:user:secret1\n"), 0o600)
+	require.NoError(t, err)
+
+	// Escape backslashes in the path for the keyword/value parser: on Windows the
+	// temp path contains them and each would otherwise escape the next character.
+	config, err := pgx.ParseConfig(fmt.Sprintf("host=host1,host2 dbname=db user=user sslmode=disable passfile=%s", strings.ReplaceAll(tfName, "\\", "\\\\")))
+	require.NoError(t, err)
+	require.Equal(t, "secret1", config.Password)
+	config.Password = "refreshed-password"
+
+	sawHost2Primary := false
+	for range 100 {
+		connCopy := *config
+		require.NoError(t, stdlib.RandomizeHostOrderFunc(context.Background(), &connCopy))
+
+		// Whichever host is primary, Config.Password is the refreshed shared password:
+		// host1 follows it as it stands, and host2 inherits it, having no entry of its own.
+		assert.Equal(t, "refreshed-password", connCopy.Password, "primary %s must keep the refreshed password", connCopy.Host)
+		for _, f := range connCopy.Fallbacks {
+			assert.NotEqual(t, "secret1", f.Password, "fallback %s must not carry the stale .pgpass entry", f.Host)
+		}
+
+		if connCopy.Host == "host2" {
+			sawHost2Primary = true
+		}
+	}
+	require.True(t, sawHost2Primary, "host2 was never primary")
+}
+
 func TestResetSessionHookCalled(t *testing.T) {
 	var mockCalled bool
 

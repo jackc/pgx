@@ -189,11 +189,14 @@ func RandomizeHostOrderFunc(ctx context.Context, connConfig *pgx.ConnConfig) err
 	demotedPrimary := connConfig.PrimaryFallback()
 
 	// The password the other hosts inherit, if Config.Password is a shared password (from the connection
-	// string or set after parsing). PrimaryFallback copies the password only when it is the primary host's
-	// own .pgpass entry, so a non-empty password there means Config.Password is not shared; when
-	// Config.Password is itself a .pgpass entry there is no shared password to preserve.
+	// string or set after parsing). Config.Password is the primary host's own .pgpass entry only while
+	// it still holds the remembered entry: once it was replaced after parsing (e.g. by a credential
+	// refresh in BeforeConnect) it is a shared password, even though the passfile flag still describes
+	// the value originally parsed. The same comparison passwordFor uses decides this; a non-empty
+	// demoted primary password alone cannot, because PrimaryFallback copies Config.Password as it
+	// stands, refreshed or not.
 	sharedPassword := connConfig.Password
-	if demotedPrimary.Password != "" {
+	if connConfig.PasswordIsPassfileEntry() {
 		sharedPassword = ""
 	}
 
@@ -266,8 +269,15 @@ func RandomizeHostOrderFunc(ctx context.Context, connConfig *pgx.ConnConfig) err
 			}
 			// The password and its source move together: a .pgpass entry promoted into Config.Password
 			// stays marked as passfile-derived, so a passwordless fallback appended after the shuffle
-			// does not inherit the promoted host's credential.
-			connConfig.SetPassword(newPrimary.Password, newPrimary.PasswordFromPassfile())
+			// does not inherit the promoted host's credential. A promoted host with no password of its
+			// own inherits the shared password instead: Config.Password is the password the new primary
+			// sends, so it must be the shared password (empty when there is none), not the promoted
+			// host's empty password — otherwise a refreshed shared password would be lost.
+			newPassword, newFromPassfile := newPrimary.Password, newPrimary.PasswordFromPassfile()
+			if !newFromPassfile && newPassword == "" {
+				newPassword = sharedPassword
+			}
+			connConfig.SetPassword(newPassword, newFromPassfile)
 		}
 	}
 	connConfig.Fallbacks = newFallbacks[:len(newFallbacks)-1]

@@ -297,6 +297,14 @@ func (c *Config) SetPassword(password string, fromPassfile bool) {
 	}
 }
 
+// PasswordIsPassfileEntry reports whether Password still holds the .pgpass entry resolved for the
+// primary host. Password may have been replaced after parsing (e.g. by a credential refresh in
+// BeforeConnect); the flag alone still describes the value originally parsed, so the current value
+// is compared against the remembered entry, the same rule passwordFor uses.
+func (c *Config) PasswordIsPassfileEntry() bool {
+	return c.passwordFromPassfile && c.Password == c.passfilePassword
+}
+
 // connectOneConfig is the configuration for a single attempt to connect to a single host.
 type connectOneConfig struct {
 	network          string

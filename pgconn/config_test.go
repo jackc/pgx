@@ -1425,8 +1425,29 @@ func TestParseConfigReadsPgPassfileForUnixSocketDir(t *testing.T) {
 	skipOnWindows(t)
 	clearPgEnvvars(t)
 
+	// pgx selects its default socket directory by probing the defaultSocketDirs candidates
+	// in order, and only the selected directory maps to the "localhost" .pgpass entry; a
+	// candidate directory that was not selected is an explicit socket directory matched by
+	// path. Probe the same candidates here (mirroring defaultHost) so the test does not
+	// assume a particular directory is the default.
+	defaultDir := ""
+	for _, dir := range []string{"/var/run/postgresql", "/private/tmp", "/tmp"} {
+		if _, err := os.Stat(dir); err == nil {
+			defaultDir = dir
+			break
+		}
+	}
+	require.NotEmpty(t, defaultDir, "expected one of the default socket directories to exist")
+	nonDefaultDir := ""
+	for _, dir := range []string{"/var/run/postgresql", "/private/tmp", "/tmp"} {
+		if dir != defaultDir {
+			nonDefaultDir = dir
+			break
+		}
+	}
+
 	tfName := filepath.Join(t.TempDir(), "config")
-	err := os.WriteFile(tfName, []byte("/custom/sock:5432:app:app:custom-sock-secret\nlocalhost:5432:app:app:localhost-secret\n"), 0o600)
+	err := os.WriteFile(tfName, []byte(fmt.Sprintf("/custom/sock:5432:app:app:custom-sock-secret\nlocalhost:5432:app:app:localhost-secret\n%s:5432:app:app:non-default-secret\n", nonDefaultDir)), 0o600)
 	require.NoError(t, err)
 
 	// An explicit socket directory is matched by path: the /custom/sock entry is its own
@@ -1443,10 +1464,25 @@ func TestParseConfigReadsPgPassfileForUnixSocketDir(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "", config.Password)
 
-	// A socket directory libpq treats as its default still resolves through localhost.
-	config, err = pgconn.ParseConfig(fmt.Sprintf("host=/tmp dbname=app user=app sslmode=disable passfile=%s", tfName))
+	// A socket directory pgx selected as its default still resolves through localhost.
+	config, err = pgconn.ParseConfig(fmt.Sprintf("host=%s dbname=app user=app sslmode=disable passfile=%s", defaultDir, tfName))
 	require.NoError(t, err)
 	assert.Equal(t, "localhost-secret", config.Password)
+
+	// A candidate directory pgx did not select as its default is an explicit socket
+	// directory: it is matched by path, so it takes its own entry, not localhost's.
+	err = os.WriteFile(tfName, []byte(fmt.Sprintf("localhost:5432:app:app:localhost-secret\n%s:5432:app:app:non-default-secret\n", nonDefaultDir)), 0o600)
+	require.NoError(t, err)
+	config, err = pgconn.ParseConfig(fmt.Sprintf("host=%s dbname=app user=app sslmode=disable passfile=%s", nonDefaultDir, tfName))
+	require.NoError(t, err)
+	assert.Equal(t, "non-default-secret", config.Password)
+
+	// And with no entry of its own, the localhost entry must not leak into it either.
+	err = os.WriteFile(tfName, []byte("localhost:5432:app:app:localhost-secret\n"), 0o600)
+	require.NoError(t, err)
+	config, err = pgconn.ParseConfig(fmt.Sprintf("host=%s dbname=app user=app sslmode=disable passfile=%s", nonDefaultDir, tfName))
+	require.NoError(t, err)
+	assert.Equal(t, "", config.Password)
 }
 
 func TestParseConfigPreferPlaintextFallbackDoesNotResolvePgPassfile(t *testing.T) {
