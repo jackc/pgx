@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -82,4 +84,156 @@ func TestNormalizeTimeoutError_PreservesErrorChain(t *testing.T) {
 	var dial *wrappedDialError
 	assert.True(t, errors.As(result, &dial), "original dial error should be preserved in the chain")
 	assert.Equal(t, "192.0.2.1:5432", dial.addr)
+}
+
+func TestPipelineQueue(t *testing.T) {
+	t.Parallel()
+
+	var q pipelineQueue[int]
+	var want []int
+	check := func() {
+		t.Helper()
+		require.Equal(t, len(want), q.size)
+		for i, v := range want {
+			require.Equal(t, v, *q.at(i))
+		}
+	}
+
+	// Wrap the head around before the queue grows, so grow has to unwrap it.
+	next := 0
+	for round := range 40 {
+		for range round%5 + 1 {
+			q.pushBack(next)
+			want = append(want, next)
+			next++
+		}
+		if round%3 == 0 {
+			q.pushFront(-round)
+			want = append([]int{-round}, want...)
+		}
+		for range round % 4 {
+			require.Equal(t, want[0], q.popFront())
+			want = want[1:]
+		}
+		check()
+	}
+
+	for len(want) > 0 {
+		require.Equal(t, want[0], q.popFront())
+		want = want[1:]
+	}
+	require.Zero(t, q.popFront())
+	check()
+}
+
+func TestPipelineQueueReset(t *testing.T) {
+	t.Parallel()
+
+	var q pipelineQueue[*int]
+	for range 10 {
+		q.pushBack(new(int))
+	}
+	buf := q.buf
+	q.reset()
+	require.Zero(t, q.size)
+	require.Equal(t, cap(buf), cap(q.buf), "a small buffer is kept")
+	for _, v := range buf {
+		require.Nil(t, v, "reset releases the elements")
+	}
+
+	for range pipelineQueueMaxRetained + 1 {
+		q.pushBack(new(int))
+	}
+	q.reset()
+	require.Nil(t, q.buf, "a large buffer is released")
+}
+
+func TestPipelineStateInitStartsClean(t *testing.T) {
+	t.Parallel()
+
+	var s pipelineState
+	s.PushBackRequestType(pipelineQueryParams)
+	s.PushBackRequestType(pipelineSyncRequest)
+	s.PushBackStatementData(&StatementDescription{}, []int16{1})
+	s.HandleError(&PgError{})
+
+	s.Init()
+
+	require.Zero(t, s.requestEventQueue.size)
+	require.Zero(t, s.statementDataQueue.size)
+	s.requestEventQueue = pipelineQueue[pipelineRequestEvent]{}
+	s.statementDataQueue = pipelineQueue[pipelineStatementData]{}
+	require.Equal(t, pipelineState{}, s, "only the queue buffers survive Init")
+}
+
+func TestPipelineCloseReleasesLargeQueues(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+
+	pgConn, err := Connect(ctx, os.Getenv("PGX_TEST_DATABASE"))
+	require.NoError(t, err)
+	defer pgConn.Close(ctx)
+
+	runPipeline := func(queries int) {
+		pipeline := pgConn.StartPipeline(ctx)
+		for range queries {
+			pipeline.SendQueryParams(`select 1`, nil, nil, nil, nil)
+		}
+		require.NoError(t, pipeline.Sync())
+		require.NoError(t, pipeline.Close())
+	}
+
+	runPipeline(10)
+	require.NotNil(t, pgConn.pipeline.state.requestEventQueue.buf, "a small buffer is kept for the next pipeline")
+
+	runPipeline(pipelineQueueMaxRetained + 1)
+	require.Nil(t, pgConn.pipeline.state.requestEventQueue.buf, "a large buffer is released when the pipeline closes")
+}
+
+func TestPipelineClosedByErrorReleasesLargeQueues(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name  string
+		close func(t *testing.T, pgConn *PgConn, pipeline *Pipeline)
+	}{
+		{
+			name: "unsynced requests",
+			close: func(t *testing.T, pgConn *PgConn, pipeline *Pipeline) {
+				require.Error(t, pipeline.Close())
+			},
+		},
+		{
+			name: "failed flush",
+			close: func(t *testing.T, pgConn *PgConn, pipeline *Pipeline) {
+				require.NoError(t, pgConn.conn.Close())
+				require.Error(t, pipeline.Flush())
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+			defer cancel()
+
+			pgConn, err := Connect(ctx, os.Getenv("PGX_TEST_DATABASE"))
+			require.NoError(t, err)
+			defer pgConn.Close(ctx)
+
+			sd, err := pgConn.Prepare(ctx, "", `select 1`, nil)
+			require.NoError(t, err)
+
+			pipeline := pgConn.StartPipeline(ctx)
+			for range pipelineQueueMaxRetained + 1 {
+				pipeline.SendQueryStatement(sd, nil, nil, nil)
+			}
+			tt.close(t, pgConn, pipeline)
+
+			require.Nil(t, pgConn.pipeline.state.requestEventQueue.buf)
+			require.Nil(t, pgConn.pipeline.state.statementDataQueue.buf)
+		})
+	}
 }

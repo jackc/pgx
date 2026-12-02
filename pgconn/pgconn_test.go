@@ -4502,6 +4502,84 @@ func TestPipelineQueryErrorBetweenSyncs(t *testing.T) {
 	ensureConnValid(t, pgConn)
 }
 
+func TestPipelineSyncError(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+
+	pgConn, err := pgconn.Connect(ctx, os.Getenv("PGX_TEST_DATABASE"))
+	require.NoError(t, err)
+	defer closeConn(t, pgConn)
+
+	if pgConn.ParameterStatus("crdb_version") != "" {
+		t.Skip("Server does not support deferred constraint (https://github.com/cockroachdb/cockroach/issues/31632)")
+	}
+
+	// The deferred constraint fails when the implicit transaction commits, so the error answers the Sync.
+	_, err = pgConn.Exec(ctx, `create temporary table t (id int primary key, n int not null unique deferrable initially deferred);
+insert into t values (1, 1), (2, 2)`).ReadAll()
+	require.NoError(t, err)
+
+	// Queries before the failing Sync move it to different positions in the pipeline's queues.
+	for _, before := range []int{0, 1, 15, 16, 17, 40} {
+		pipeline := pgConn.StartPipeline(ctx)
+		for range before {
+			pipeline.SendQueryParams(`select 1`, nil, nil, nil, nil)
+		}
+		pipeline.SendQueryParams(`update t set n = 1 where id = 2`, nil, nil, nil, nil)
+		require.NoError(t, pipeline.Sync())
+		pipeline.SendQueryParams(`select 2`, nil, nil, nil, nil)
+		require.NoError(t, pipeline.Sync())
+
+		for range before {
+			results, err := pipeline.GetResults()
+			require.NoError(t, err)
+			rr, ok := results.(*pgconn.ResultReader)
+			require.Truef(t, ok, "expected ResultReader, got: %#v", results)
+			require.NoError(t, rr.Read().Err)
+		}
+
+		results, err := pipeline.GetResults()
+		require.NoError(t, err)
+		rr, ok := results.(*pgconn.ResultReader)
+		require.Truef(t, ok, "expected ResultReader, got: %#v", results)
+		require.Equal(t, "UPDATE 1", rr.Read().CommandTag.String())
+
+		results, err = pipeline.GetResults()
+		var pgErr *pgconn.PgError
+		require.ErrorAs(t, err, &pgErr)
+		require.Equal(t, "23505", pgErr.Code)
+		require.Nil(t, results)
+
+		results, err = pipeline.GetResults()
+		require.NoError(t, err)
+		_, ok = results.(*pgconn.PipelineSync)
+		require.Truef(t, ok, "expected PipelineSync, got: %#v", results)
+
+		results, err = pipeline.GetResults()
+		require.NoError(t, err)
+		rr, ok = results.(*pgconn.ResultReader)
+		require.Truef(t, ok, "expected ResultReader, got: %#v", results)
+		readResult := rr.Read()
+		require.NoError(t, readResult.Err)
+		require.Equal(t, "2", string(readResult.Rows[0][0]))
+
+		results, err = pipeline.GetResults()
+		require.NoError(t, err)
+		_, ok = results.(*pgconn.PipelineSync)
+		require.Truef(t, ok, "expected PipelineSync, got: %#v", results)
+
+		results, err = pipeline.GetResults()
+		require.NoError(t, err)
+		require.Nil(t, results)
+
+		require.NoError(t, pipeline.Close())
+	}
+
+	ensureConnValid(t, pgConn)
+}
+
 func TestPipelineFlushForSingleRequests(t *testing.T) {
 	t.Parallel()
 
