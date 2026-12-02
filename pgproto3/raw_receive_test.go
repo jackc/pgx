@@ -29,16 +29,16 @@ func TestFrontendReceiveRawBatch(t *testing.T) {
 	assert.Equal(t, 1, n)
 	assert.Equal(t, row, batch)
 
-	frame, n, err := f.ReceiveRawBatch('D', len(wire))
+	raw, n, err := f.ReceiveRawBatch('D', len(wire))
 	require.NoError(t, err)
 	assert.Equal(t, 1, n)
-	assert.Equal(t, ready, frame)
-	msg, err := f.DecodeRaw(frame)
+	assert.Equal(t, ready, raw)
+	msg, err := f.DecodeRawMessage(raw)
 	require.NoError(t, err)
 	assert.Equal(t, &pgproto3.ReadyForQuery{TxStatus: 'I'}, msg)
 }
 
-func TestFrontendReceiveRawBatchLeavesPartialFrame(t *testing.T) {
+func TestFrontendReceiveRawBatchLeavesPartialMessage(t *testing.T) {
 	t.Parallel()
 
 	row := []byte{'D', 0, 0, 0, 6, 0, 0}
@@ -141,7 +141,7 @@ func TestFrontendReceiveRawExceededMaxBodyLen(t *testing.T) {
 	assert.Equal(t, 3, bodyLenErr.ActualBodyLen)
 }
 
-func TestFrontendReceiveRawFrameLargerThanReadBuffer(t *testing.T) {
+func TestFrontendReceiveRawMessageLargerThanReadBuffer(t *testing.T) {
 	t.Parallel()
 
 	row, err := (&pgproto3.DataRow{Values: [][]byte{bytes.Repeat([]byte("x"), 256)}}).Encode(nil)
@@ -152,7 +152,7 @@ func TestFrontendReceiveRawFrameLargerThanReadBuffer(t *testing.T) {
 	assert.Equal(t, row, raw)
 }
 
-func TestFrontendDecodeRawPreservesBufferedInput(t *testing.T) {
+func TestFrontendDecodeRawMessagePreservesBufferedInput(t *testing.T) {
 	t.Parallel()
 
 	bindComplete := []byte{'2', 0, 0, 0, 4}
@@ -161,7 +161,7 @@ func TestFrontendDecodeRawPreservesBufferedInput(t *testing.T) {
 
 	raw, err := f.ReceiveRaw()
 	require.NoError(t, err)
-	msg, err := f.DecodeRaw(raw)
+	msg, err := f.DecodeRawMessage(raw)
 	require.NoError(t, err)
 	assert.IsType(t, &pgproto3.BindComplete{}, msg)
 	assert.Equal(t, bindComplete, raw)
@@ -171,7 +171,7 @@ func TestFrontendDecodeRawPreservesBufferedInput(t *testing.T) {
 	assert.Equal(t, &pgproto3.ReadyForQuery{TxStatus: 'I'}, msg)
 }
 
-func TestFrontendDecodeRawPreservesInterruptedReceive(t *testing.T) {
+func TestFrontendDecodeRawMessagePreservesInterruptedReceive(t *testing.T) {
 	t.Parallel()
 
 	server := &interruptReader{}
@@ -180,7 +180,7 @@ func TestFrontendDecodeRawPreservesInterruptedReceive(t *testing.T) {
 	_, err := f.Receive()
 	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
 
-	_, err = f.DecodeRaw([]byte{'Z', 0, 0, 0, 4})
+	_, err = f.DecodeRawMessage([]byte{'Z', 0, 0, 0, 4})
 	require.Error(t, err)
 
 	server.push([]byte{'I'})
@@ -238,11 +238,11 @@ func BenchmarkFrontendForwardDataRows(b *testing.B) {
 			reader.Reset(wire)
 			buf = buf[:0]
 			for n := 0; n < rows; {
-				frame, count, err := f.ReceiveRawBatch('D', 10<<10)
+				raw, count, err := f.ReceiveRawBatch('D', 10<<10)
 				if err != nil || count == 0 {
 					b.Fatalf("receive batch: count=%d, err=%v", count, err)
 				}
-				buf = append(buf, frame...)
+				buf = append(buf, raw...)
 				n += count
 			}
 		}

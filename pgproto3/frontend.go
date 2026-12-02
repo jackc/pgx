@@ -315,7 +315,7 @@ func translateEOFtoErrUnexpectedEOF(err error) error {
 }
 
 // Receive receives a message from the backend. The returned message is only valid
-// until the next call to Receive, ReceiveRaw, ReceiveRawBatch, or DecodeRaw.
+// until the next call to Receive, ReceiveRaw, ReceiveRawBatch, or DecodeRawMessage.
 func (f *Frontend) Receive() (BackendMessage, error) {
 	if !f.partialMsg {
 		header, err := f.cr.Next(5)
