@@ -1,7 +1,6 @@
 package pgconn
 
 import (
-	"container/list"
 	"context"
 	"crypto/md5"
 	"crypto/tls"
@@ -2459,41 +2458,43 @@ type pipelineRequestEvent struct {
 	BeforeFlushOrSync bool
 }
 
+type pipelineStatementData struct {
+	sd            *StatementDescription
+	resultFormats []int16
+}
+
 type pipelineState struct {
-	requestEventQueue          list.List
-	statementDescriptionsQueue list.List
-	resultFormatsQueue         list.List
+	requestEventQueue          pipelineQueue[pipelineRequestEvent]
+	statementDataQueue         pipelineQueue[pipelineStatementData]
 	lastRequestType            pipelineRequestType
 	pgErr                      *PgError
 	expectedReadyForQueryCount int
 }
 
+// Init resets s for a new pipeline. Only the queue buffers are kept.
 func (s *pipelineState) Init() {
-	s.requestEventQueue.Init()
-	s.statementDescriptionsQueue.Init()
-	s.resultFormatsQueue.Init()
-	s.lastRequestType = pipelineNil
+	s.requestEventQueue.reset()
+	s.statementDataQueue.reset()
+	*s = pipelineState{requestEventQueue: s.requestEventQueue, statementDataQueue: s.statementDataQueue}
 }
 
 func (s *pipelineState) RegisterSendingToServer() {
-	for elem := s.requestEventQueue.Back(); elem != nil; elem = elem.Prev() {
-		val := elem.Value.(pipelineRequestEvent)
+	for i := s.requestEventQueue.size - 1; i >= 0; i-- {
+		val := s.requestEventQueue.at(i)
 		if val.WasSentToServer {
 			return
 		}
 		val.WasSentToServer = true
-		elem.Value = val
 	}
 }
 
 func (s *pipelineState) registerFlushingBufferOnServer() {
-	for elem := s.requestEventQueue.Back(); elem != nil; elem = elem.Prev() {
-		val := elem.Value.(pipelineRequestEvent)
+	for i := s.requestEventQueue.size - 1; i >= 0; i-- {
+		val := s.requestEventQueue.at(i)
 		if val.BeforeFlushOrSync {
 			return
 		}
 		val.BeforeFlushOrSync = true
-		elem.Value = val
 	}
 }
 
@@ -2503,7 +2504,7 @@ func (s *pipelineState) PushBackRequestType(req pipelineRequestType) {
 	}
 
 	if req != pipelineFlushRequest {
-		s.requestEventQueue.PushBack(pipelineRequestEvent{RequestType: req})
+		s.requestEventQueue.pushBack(pipelineRequestEvent{RequestType: req})
 	}
 	if req == pipelineFlushRequest || req == pipelineSyncRequest {
 		s.registerFlushingBufferOnServer()
@@ -2517,16 +2518,15 @@ func (s *pipelineState) PushBackRequestType(req pipelineRequestType) {
 
 func (s *pipelineState) ExtractFrontRequestType() pipelineRequestType {
 	for {
-		elem := s.requestEventQueue.Front()
-		if elem == nil {
+		if s.requestEventQueue.size == 0 {
 			return pipelineNil
 		}
-		val := elem.Value.(pipelineRequestEvent)
+		val := *s.requestEventQueue.at(0)
 		if !(val.WasSentToServer && val.BeforeFlushOrSync) {
 			return pipelineNil
 		}
 
-		s.requestEventQueue.Remove(elem)
+		s.requestEventQueue.popFront()
 		if val.RequestType == pipelineSyncRequest {
 			s.pgErr = nil
 		}
@@ -2543,26 +2543,12 @@ func (s *pipelineState) ExtractFrontRequestType() pipelineRequestType {
 }
 
 func (s *pipelineState) PushBackStatementData(sd *StatementDescription, resultFormats []int16) {
-	s.statementDescriptionsQueue.PushBack(sd)
-	s.resultFormatsQueue.PushBack(resultFormats)
+	s.statementDataQueue.pushBack(pipelineStatementData{sd: sd, resultFormats: resultFormats})
 }
 
 func (s *pipelineState) ExtractFrontStatementData() (*StatementDescription, []int16) {
-	sdElem := s.statementDescriptionsQueue.Front()
-	var sd *StatementDescription
-	if sdElem != nil {
-		s.statementDescriptionsQueue.Remove(sdElem)
-		sd = sdElem.Value.(*StatementDescription)
-	}
-
-	rfElem := s.resultFormatsQueue.Front()
-	var resultFormats []int16
-	if rfElem != nil {
-		s.resultFormatsQueue.Remove(rfElem)
-		resultFormats = rfElem.Value.([]int16)
-	}
-
-	return sd, resultFormats
+	d := s.statementDataQueue.popFront()
+	return d.sd, d.resultFormats
 }
 
 func (s *pipelineState) HandleError(err *PgError) {
@@ -2576,8 +2562,8 @@ func (s *pipelineState) HandleReadyForQuery() {
 func (s *pipelineState) PendingSync() bool {
 	var notPendingSync bool
 
-	if elem := s.requestEventQueue.Back(); elem != nil {
-		val := elem.Value.(pipelineRequestEvent)
+	if s.requestEventQueue.size > 0 {
+		val := s.requestEventQueue.at(s.requestEventQueue.size - 1)
 		notPendingSync = (val.RequestType == pipelineSyncRequest) && val.WasSentToServer
 	} else {
 		notPendingSync = (s.lastRequestType == pipelineSyncRequest) || (s.lastRequestType == pipelineNil)
@@ -2588,12 +2574,78 @@ func (s *pipelineState) PendingSync() bool {
 
 // hasSentRequests reports whether the oldest unread request was already sent to the server.
 func (s *pipelineState) hasSentRequests() bool {
-	elem := s.requestEventQueue.Front()
-	return elem != nil && elem.Value.(pipelineRequestEvent).WasSentToServer
+	return s.requestEventQueue.size > 0 && s.requestEventQueue.at(0).WasSentToServer
 }
 
 func (s *pipelineState) ExpectedReadyForQuery() int {
 	return s.expectedReadyForQueryCount
+}
+
+// pipelineQueueMaxRetained is the capacity up to which a queue keeps its buffer when it is reset.
+const pipelineQueueMaxRetained = 1024
+
+// pipelineQueue is a FIFO queue in a ring buffer.
+type pipelineQueue[T any] struct {
+	buf  []T
+	head int
+	size int
+}
+
+func (q *pipelineQueue[T]) reset() {
+	if len(q.buf) > pipelineQueueMaxRetained {
+		*q = pipelineQueue[T]{}
+		return
+	}
+	// Slots outside the queued elements are already zero, so a drained queue needs no clearing.
+	if q.size > 0 {
+		clear(q.buf)
+	}
+	q.head = 0
+	q.size = 0
+}
+
+// at returns the i-th element from the front. i must be less than q.size.
+func (q *pipelineQueue[T]) at(i int) *T {
+	return &q.buf[(q.head+i)%len(q.buf)]
+}
+
+func (q *pipelineQueue[T]) pushBack(v T) {
+	if q.size == len(q.buf) {
+		q.grow()
+	}
+	q.buf[(q.head+q.size)%len(q.buf)] = v
+	q.size++
+}
+
+func (q *pipelineQueue[T]) pushFront(v T) {
+	if q.size == len(q.buf) {
+		q.grow()
+	}
+	q.head = (q.head + len(q.buf) - 1) % len(q.buf)
+	q.buf[q.head] = v
+	q.size++
+}
+
+// popFront removes and returns the front element, or the zero value if q is empty.
+func (q *pipelineQueue[T]) popFront() T {
+	var zero T
+	if q.size == 0 {
+		return zero
+	}
+	v := q.buf[q.head]
+	q.buf[q.head] = zero
+	q.head = (q.head + 1) % len(q.buf)
+	q.size--
+	return v
+}
+
+// grow doubles the capacity of a full q.
+func (q *pipelineQueue[T]) grow() {
+	buf := make([]T, max(2*len(q.buf), 16))
+	n := copy(buf, q.buf[q.head:])
+	copy(buf[n:], q.buf[:q.head])
+	q.buf = buf
+	q.head = 0
 }
 
 // StartPipeline switches the connection to pipeline mode and returns a *Pipeline. In pipeline mode requests can be sent
@@ -2618,6 +2670,8 @@ func (pgConn *PgConn) StartPipeline(ctx context.Context) *Pipeline {
 	pgConn.pipeline = Pipeline{
 		conn: pgConn,
 		ctx:  ctx,
+		// Keep the queues of the previous pipeline on this connection, so they don't grow again.
+		state: pgConn.pipeline.state,
 	}
 	pgConn.pipeline.state.Init()
 
@@ -2752,6 +2806,7 @@ func (p *Pipeline) Flush() error {
 
 		p.conn.asyncClose()
 
+		p.state.Init()
 		p.conn.contextWatcher.Unwatch()
 		p.conn.unlock()
 		p.closed = true
@@ -3009,7 +3064,7 @@ func (p *Pipeline) getResultsSync() (*PipelineSync, error) {
 		return &PipelineSync{}, nil
 	case *pgproto3.ErrorResponse:
 		// Error message that is received while expecting a Sync message still consumes the expected Sync. Put it back.
-		p.state.requestEventQueue.PushFront(pipelineRequestEvent{RequestType: pipelineSyncRequest, WasSentToServer: true, BeforeFlushOrSync: true})
+		p.state.requestEventQueue.pushFront(pipelineRequestEvent{RequestType: pipelineSyncRequest, WasSentToServer: true, BeforeFlushOrSync: true})
 
 		pgErr := ErrorResponseToPgError(msg)
 		p.state.HandleError(pgErr)
@@ -3149,6 +3204,7 @@ func (p *Pipeline) Close() error {
 	if p.state.PendingSync() {
 		p.conn.asyncClose()
 		p.err = errors.New("pipeline has unsynced requests")
+		p.state.Init()
 		p.conn.contextWatcher.Unwatch()
 		p.conn.unlock()
 
@@ -3176,6 +3232,9 @@ func (p *Pipeline) Close() error {
 		}
 	}
 
+	// The connection keeps the queues for its next pipeline, which may never come, so release what
+	// this one leaves behind now.
+	p.state.Init()
 	p.conn.contextWatcher.Unwatch()
 	p.conn.unlock()
 
