@@ -4,92 +4,93 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"math"
 )
 
-// ReceiveRaw reads one backend frame without decoding its body. The frame
-// includes the message type and length header. See [Frontend.ReceiveRawBatch]
-// for the lifetime of the returned bytes and when to fall back to Receive.
+const backendMessageHeaderLen = 5
+
+// ReceiveRaw reads a single backend message, including the message type and length header.
+// See [Frontend.ReceiveRawBatch] for the lifetime of the returned bytes and when to use [Frontend.Receive].
 func (f *Frontend) ReceiveRaw() ([]byte, error) {
 	frame, _, err := f.ReceiveRawBatch(0, 0)
 	return frame, err
 }
 
-// ReceiveRawBatch reads one backend frame and, if its type is batchType,
-// includes consecutive complete frames of that type already in the read
-// buffer. It never reads ahead to complete an additional frame. maxBatchBytes
-// bounds the total bytes in a batch, but the first frame is always included.
-// A nonpositive maxBatchBytes disables batching.
+// ReceiveRawBatch reads one backend message. If its type is batchType, it also returns consecutive complete messages of
+// the same type already in the read buffer. maxBatchBytes limits the total bytes returned, except that the first message
+// is always included. A nonpositive maxBatchBytes disables batching.
 //
-// The returned bytes include the headers and are valid only until the next
-// receive call. Copy them if they need to be retained. Raw reads validate
-// frame lengths but do not validate or decode message bodies.
+// The returned bytes include each message's type and length header and are valid only until the next receive call.
+// The message bodies are returned without decoding or validation.
 //
-// A nil slice with a nil error means the caller must use [Frontend.Receive]:
-// wire tracing is active or a previous typed receive has a partial message.
+// If tracing is active or a previous call to [Frontend.Receive] left a partial message, ReceiveRawBatch returns nil
+// bytes, zero count, and a nil error without consuming any input. Call [Frontend.Receive] in that case.
 func (f *Frontend) ReceiveRawBatch(batchType byte, maxBatchBytes int) ([]byte, int, error) {
 	if f.tracer != nil || f.partialMsg {
 		return nil, 0, nil
 	}
-	header, err := f.cr.peek(5)
+	cr := f.cr
+	header, err := cr.peek(backendMessageHeaderLen)
 	if err != nil {
 		return nil, 0, translateEOFtoErrUnexpectedEOF(err)
 	}
-	first, err := f.rawFrameLength(header)
+	firstLen, err := f.rawFrameLength(header)
 	if err != nil {
 		return nil, 0, err
 	}
 	firstType := header[0]
-	if _, err := f.cr.peek(first); err != nil {
+	if _, err := cr.peek(firstLen); err != nil {
 		return nil, 0, translateEOFtoErrUnexpectedEOF(err)
 	}
-	end := f.cr.rp + first
+	start := cr.rp
+	end := start + firstLen
 	count := 1
 	if firstType == batchType {
-		for f.cr.wp-end >= 5 && end-f.cr.rp < maxBatchBytes {
-			header := (*f.cr.buf)[end : end+5]
+		for cr.wp-end >= backendMessageHeaderLen && end-start < maxBatchBytes {
+			header := (*cr.buf)[end : end+backendMessageHeaderLen]
 			if header[0] != batchType {
 				break
 			}
 			n, err := f.rawFrameLength(header)
-			if err != nil || n > f.cr.wp-end || n > maxBatchBytes-(end-f.cr.rp) {
+			if err != nil || n > cr.wp-end || n > maxBatchBytes-(end-start) {
 				break
 			}
 			end += n
 			count++
 		}
 	}
-	start := f.cr.rp
-	f.cr.rp = end
-	return (*f.cr.buf)[start:end:end], count, nil
+	cr.rp = end
+	return (*cr.buf)[start:end:end], count, nil
 }
 
 func (f *Frontend) rawFrameLength(header []byte) (int, error) {
-	size := int(int32(binary.BigEndian.Uint32(header[1:5])))
-	if size < 4 || size == int(^uint(0)>>1) {
-		return 0, fmt.Errorf("invalid message length: %d", size)
+	// The wire length excludes the type byte. Adding it can overflow on 32-bit platforms.
+	length := int(int32(binary.BigEndian.Uint32(header[1:])))
+	if length < 4 || length == math.MaxInt {
+		return 0, fmt.Errorf("invalid message length: %d", length)
 	}
-	if f.maxBodyLen > 0 && size-4 > f.maxBodyLen {
-		return 0, &ExceededMaxBodyLenErr{f.maxBodyLen, size - 4}
+
+	bodyLen := length - 4
+	if f.maxBodyLen > 0 && bodyLen > f.maxBodyLen {
+		return 0, &ExceededMaxBodyLenErr{MaxExpectedBodyLen: f.maxBodyLen, ActualBodyLen: bodyLen}
 	}
-	return size + 1, nil
+	return length + 1, nil
 }
 
-// DecodeRaw decodes a single complete backend frame without reading from the
-// connection. For a batch, call it with one frame at a time. The message may
-// reference frame and is valid only until the next receive or DecodeRaw call.
+// DecodeRaw decodes a single complete backend message, including its type and length header.
+// The returned message may reference frame and is valid only until the next receive or DecodeRaw call.
 func (f *Frontend) DecodeRaw(frame []byte) (BackendMessage, error) {
-	if len(frame) < 5 {
+	if len(frame) < backendMessageHeaderLen {
 		return nil, io.ErrUnexpectedEOF
 	}
-	size, err := f.rawFrameLength(frame[:5])
+	size, err := f.rawFrameLength(frame[:backendMessageHeaderLen])
 	if err != nil {
 		return nil, err
 	}
 	if size != len(frame) {
 		return nil, fmt.Errorf("raw frame length is %d, want %d", len(frame), size)
 	}
-	// The complete frame fits in the temporary reader. Matching minBufSize
-	// also keeps Next(0) from returning the borrowed frame to the buffer pool.
+	// Match minBufSize to the frame length so a zero-length body cannot return the borrowed frame to the buffer pool.
 	savedReader := *f.cr
 	savedBuffer := *savedReader.buf
 	savedType, savedBodyLen, savedPartial := f.msgType, f.bodyLen, f.partialMsg
