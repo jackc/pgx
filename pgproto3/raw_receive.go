@@ -12,8 +12,8 @@ const backendMessageHeaderLen = 5
 // ReceiveRaw reads a single backend message, including the message type and length header.
 // See [Frontend.ReceiveRawBatch] for the lifetime of the returned bytes and when to use [Frontend.Receive].
 func (f *Frontend) ReceiveRaw() ([]byte, error) {
-	frame, _, err := f.ReceiveRawBatch(0, 0)
-	return frame, err
+	raw, _, err := f.ReceiveRawBatch(0, 0)
+	return raw, err
 }
 
 // ReceiveRawBatch reads one backend message. If its type is batchType, it also returns consecutive complete messages of
@@ -34,7 +34,7 @@ func (f *Frontend) ReceiveRawBatch(batchType byte, maxBatchBytes int) ([]byte, i
 	if err != nil {
 		return nil, 0, translateEOFtoErrUnexpectedEOF(err)
 	}
-	firstLen, err := f.rawFrameLength(header)
+	firstLen, err := f.rawMessageSize(header)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -51,7 +51,7 @@ func (f *Frontend) ReceiveRawBatch(batchType byte, maxBatchBytes int) ([]byte, i
 			if header[0] != batchType {
 				break
 			}
-			n, err := f.rawFrameLength(header)
+			n, err := f.rawMessageSize(header)
 			if err != nil || n > cr.wp-end || n > maxBatchBytes-(end-start) {
 				break
 			}
@@ -63,7 +63,7 @@ func (f *Frontend) ReceiveRawBatch(batchType byte, maxBatchBytes int) ([]byte, i
 	return (*cr.buf)[start:end:end], count, nil
 }
 
-func (f *Frontend) rawFrameLength(header []byte) (int, error) {
+func (f *Frontend) rawMessageSize(header []byte) (int, error) {
 	// The wire length excludes the type byte. Adding it can overflow on 32-bit platforms.
 	length := int(int32(binary.BigEndian.Uint32(header[1:])))
 	if length < 4 || length == math.MaxInt {
@@ -77,20 +77,20 @@ func (f *Frontend) rawFrameLength(header []byte) (int, error) {
 	return length + 1, nil
 }
 
-// DecodeRaw decodes a single complete backend message, including its type and length header.
-// The returned message may reference frame and is valid only until the next receive or DecodeRaw call.
-func (f *Frontend) DecodeRaw(frame []byte) (BackendMessage, error) {
-	if len(frame) < backendMessageHeaderLen {
+// DecodeRawMessage decodes a single complete backend message, including its type and length header.
+// The returned message may reference src and is valid only until the next receive or DecodeRawMessage call.
+func (f *Frontend) DecodeRawMessage(src []byte) (BackendMessage, error) {
+	if len(src) < backendMessageHeaderLen {
 		return nil, io.ErrUnexpectedEOF
 	}
-	size, err := f.rawFrameLength(frame[:backendMessageHeaderLen])
+	size, err := f.rawMessageSize(src[:backendMessageHeaderLen])
 	if err != nil {
 		return nil, err
 	}
-	if size != len(frame) {
-		return nil, fmt.Errorf("raw frame length is %d, want %d", len(frame), size)
+	if size != len(src) {
+		return nil, fmt.Errorf("raw message length is %d, want %d", len(src), size)
 	}
-	// Match minBufSize to the frame length so a zero-length body cannot return the borrowed frame to the buffer pool.
+	// Match minBufSize to the message length so a zero-length body cannot return the borrowed bytes to the buffer pool.
 	savedReader := *f.cr
 	savedBuffer := *savedReader.buf
 	savedType, savedBodyLen, savedPartial := f.msgType, f.bodyLen, f.partialMsg
@@ -100,8 +100,8 @@ func (f *Frontend) DecodeRaw(frame []byte) (BackendMessage, error) {
 		f.msgType, f.bodyLen, f.partialMsg = savedType, savedBodyLen, savedPartial
 	}()
 
-	*savedReader.buf = frame
-	*f.cr = chunkReader{buf: savedReader.buf, wp: len(frame), minBufSize: len(frame)}
+	*savedReader.buf = src
+	*f.cr = chunkReader{buf: savedReader.buf, wp: len(src), minBufSize: len(src)}
 	f.partialMsg = false
 	return f.Receive()
 }
