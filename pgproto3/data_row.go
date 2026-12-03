@@ -10,6 +10,9 @@ import (
 	"github.com/jackc/pgx/v5/internal/pgio"
 )
 
+// DataRowMessageType is the wire type byte for a DataRow.
+const DataRowMessageType byte = 'D'
+
 type DataRow struct {
 	Values [][]byte
 }
@@ -63,7 +66,7 @@ func (dst *DataRow) Decode(src []byte) error {
 
 // Encode encodes src into dst. dst will include the 1 byte message type identifier and the 4 byte message length.
 func (src *DataRow) Encode(dst []byte) ([]byte, error) {
-	dst, sp := beginMessage(dst, 'D')
+	dst, sp := beginMessage(dst, DataRowMessageType)
 
 	if len(src.Values) > math.MaxUint16 {
 		return nil, errors.New("too many values")

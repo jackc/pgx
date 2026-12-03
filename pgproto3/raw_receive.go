@@ -64,6 +64,36 @@ func (m *RawBackendMessage) WireSize() int {
 	return backendMessageHeaderLen + len(m.body)
 }
 
+// RawDataRow is a DataRow whose column data has not been decoded.
+type RawDataRow RawBackendMessage
+
+// Backend identifies this message as sendable by the PostgreSQL backend.
+func (*RawDataRow) Backend() {}
+
+// Decode stores the DataRow body without decoding its columns.
+func (m *RawDataRow) Decode(body []byte) error {
+	raw := (*RawBackendMessage)(m)
+	raw.kind = DataRowMessageType
+	return raw.Decode(body)
+}
+
+// Encode appends the DataRow, including its type and length header, to dst.
+func (m *RawDataRow) Encode(dst []byte) ([]byte, error) {
+	return (*RawBackendMessage)(m).Encode(dst)
+}
+
+// WireSize returns the byte length of the encoded DataRow, including the header.
+func (m *RawDataRow) WireSize() int {
+	return (*RawBackendMessage)(m).WireSize()
+}
+
+func (m *RawBackendMessage) asBackendMessage() BackendMessage {
+	if m.kind == DataRowMessageType {
+		return (*RawDataRow)(m)
+	}
+	return m
+}
+
 type rawBackendMessageBatch struct {
 	single       RawBackendMessage
 	singleResult [1]BackendMessage
@@ -75,8 +105,9 @@ type rawBackendMessageBatch struct {
 // complete the first message. Additional messages must already be in the read buffer and fit within maxBatchBytes.
 // The first message is included even if it exceeds maxBatchBytes. A nonpositive maxBatchBytes disables batching.
 //
-// The returned slice and its RawBackendMessages borrow frontend storage until the next call to Receive,
-// PeekMessageType, or ReceiveRawBatch. Encode appends each message's original type, length, and undecoded body.
+// DataRows are returned as *RawDataRow. Other types are returned as *RawBackendMessage. The slice and
+// its messages borrow frontend storage until the next call to Receive, PeekMessageType, or ReceiveRawBatch.
+// Encode appends each message's original type, length, and undecoded body.
 //
 // If the next message has a different type, the caller requested authentication messages ('R'), tracing is active,
 // or Receive has a partial message, ReceiveRawBatch returns a nil slice and nil error without consuming
@@ -109,7 +140,7 @@ func (f *Frontend) ReceiveRawBatch(batchType byte, maxBatchBytes int) ([]Backend
 	end := start + firstLen
 	if cr.wp-end < backendMessageHeaderLen || firstLen >= maxBatchBytes || (*cr.buf)[end] != batchType {
 		batch.single = RawBackendMessage{reader: cr, start: start, end: end, kind: batchType}
-		batch.singleResult[0] = &batch.single
+		batch.singleResult[0] = batch.single.asBackendMessage()
 		cr.rp = end
 		return batch.singleResult[:], nil
 	}
@@ -132,7 +163,7 @@ func (f *Frontend) ReceiveRawBatch(batchType byte, maxBatchBytes int) ([]Backend
 	clear(batch.messages)
 	batch.messages = slices.Grow(batch.messages[:0], len(batch.raw))[:len(batch.raw)]
 	for i := range batch.raw {
-		batch.messages[i] = &batch.raw[i]
+		batch.messages[i] = batch.raw[i].asBackendMessage()
 	}
 	cr.rp = end
 	return batch.messages, nil

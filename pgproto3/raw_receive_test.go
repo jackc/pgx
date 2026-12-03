@@ -22,11 +22,15 @@ func TestFrontendReceiveRawBatch(t *testing.T) {
 	batch, err := f.ReceiveRawBatch('D', 2*len(row))
 	require.NoError(t, err)
 	require.Len(t, batch, 2)
+	for _, msg := range batch {
+		assert.IsType(t, &pgproto3.RawDataRow{}, msg)
+	}
 	assert.Equal(t, wire[:2*len(row)], encodeRawMessages(t, batch))
 
 	batch, err = f.ReceiveRawBatch('D', len(wire))
 	require.NoError(t, err)
 	require.Len(t, batch, 1)
+	assert.IsType(t, &pgproto3.RawDataRow{}, batch[0])
 	assert.Equal(t, row, encodeRawMessages(t, batch))
 
 	batch, err = f.ReceiveRawBatch('D', len(wire))
@@ -208,23 +212,34 @@ func TestFrontendReceiveRawMessageLargerThanReadBuffer(t *testing.T) {
 	assert.Equal(t, row, encodeRawMessages(t, raw))
 }
 
-func TestRawBackendMessageDecode(t *testing.T) {
+func TestRawDataRowDecode(t *testing.T) {
 	t.Parallel()
 
-	row := []byte{'D', 0, 0, 0, 6, 0, 0}
-	f := pgproto3.NewFrontend(bytes.NewReader(row), io.Discard)
-	messages, err := f.ReceiveRawBatch('D', 0)
+	msg := &pgproto3.RawDataRow{}
+	row, err := (&pgproto3.DataRow{Values: [][]byte{[]byte("new")}}).Encode(nil)
 	require.NoError(t, err)
-	require.Len(t, messages, 1)
-	msg, ok := messages[0].(*pgproto3.RawBackendMessage)
-	require.True(t, ok)
+	require.NoError(t, msg.Decode(row[5:]))
 	assert.Equal(t, len(row), msg.WireSize())
-
-	newRow, err := (&pgproto3.DataRow{Values: [][]byte{[]byte("new")}}).Encode(nil)
+	encoded, err := msg.Encode(nil)
 	require.NoError(t, err)
-	require.NoError(t, msg.Decode(newRow[5:]))
-	assert.Equal(t, len(newRow), msg.WireSize())
-	assert.Equal(t, newRow, encodeRawMessages(t, messages))
+	assert.Equal(t, row, encoded)
+}
+
+func TestFrontendReceiveRawBatchPreservesOtherMessageTypes(t *testing.T) {
+	t.Parallel()
+
+	completion, err := (&pgproto3.CommandComplete{CommandTag: []byte("SELECT 1")}).Encode(nil)
+	require.NoError(t, err)
+	wire := bytes.Repeat(completion, 2)
+	f := pgproto3.NewFrontend(bytes.NewReader(wire), io.Discard)
+
+	batch, err := f.ReceiveRawBatch('C', len(wire))
+	require.NoError(t, err)
+	require.Len(t, batch, 2)
+	for _, msg := range batch {
+		assert.IsType(t, &pgproto3.RawBackendMessage{}, msg)
+	}
+	assert.Equal(t, wire, encodeRawMessages(t, batch))
 }
 
 func encodeRawMessages(t *testing.T, messages []pgproto3.BackendMessage) []byte {
