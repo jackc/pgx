@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"slices"
 )
 
 const backendMessageHeaderLen = 5
@@ -22,38 +23,100 @@ func (f *Frontend) PeekMessageType() (byte, error) {
 	return header[0], nil
 }
 
+// RawBackendMessage is one PostgreSQL backend message with an undecoded body.
+type RawBackendMessage struct {
+	reader     *chunkReader
+	start, end int
+	kind       byte
+	body       []byte
+}
+
+func (*RawBackendMessage) Backend() {}
+
+// Decode stores the undecoded body for this message's existing type.
+func (m *RawBackendMessage) Decode(body []byte) error {
+	if m.kind == 0 {
+		return fmt.Errorf("raw backend message type is unset")
+	}
+	m.reader = nil
+	m.body = body
+	return nil
+}
+
+// Encode appends the backend message to dst.
+func (m *RawBackendMessage) Encode(dst []byte) ([]byte, error) {
+	if m.reader != nil {
+		return append(dst, (*m.reader.buf)[m.start:m.end]...), nil
+	}
+	if m.kind == 0 {
+		return nil, fmt.Errorf("raw backend message type is unset")
+	}
+	dst, sp := beginMessage(dst, m.kind)
+	dst = append(dst, m.body...)
+	return finishMessage(dst, sp)
+}
+
+// WireSize returns the byte length of the encoded message, including the header.
+func (m *RawBackendMessage) WireSize() int {
+	if m.reader != nil {
+		return m.end - m.start
+	}
+	return backendMessageHeaderLen + len(m.body)
+}
+
+type rawBackendMessageBatch struct {
+	single       RawBackendMessage
+	singleResult [1]BackendMessage
+	raw          []RawBackendMessage
+	messages     []BackendMessage
+}
+
 // ReceiveRawBatch reads consecutive complete backend messages of the given type. It may read from the connection to
 // complete the first message. Additional messages must already be in the read buffer and fit within maxBatchBytes.
 // The first message is included even if it exceeds maxBatchBytes. A nonpositive maxBatchBytes disables batching.
 //
-// The returned bytes include each message's type and length header. The message bodies are returned without decoding
-// or validation. The bytes are valid only until the next call to Receive, PeekMessageType, or ReceiveRawBatch.
+// The returned slice and its RawBackendMessages borrow frontend storage until the next call to Receive,
+// PeekMessageType, or ReceiveRawBatch. Encode appends each message's original type, length, and undecoded body.
 //
 // If the next message has a different type, the caller requested authentication messages ('R'), tracing is active,
-// or Receive has a partial message, ReceiveRawBatch returns nil bytes, zero count, and a nil error without consuming
+// or Receive has a partial message, ReceiveRawBatch returns a nil slice and nil error without consuming
 // the pending message. Call [Frontend.Receive] in that case.
-func (f *Frontend) ReceiveRawBatch(batchType byte, maxBatchBytes int) ([]byte, int, error) {
+func (f *Frontend) ReceiveRawBatch(batchType byte, maxBatchBytes int) ([]BackendMessage, error) {
 	if batchType == 'R' || f.tracer != nil || f.partialMsg {
-		return nil, 0, nil
+		return nil, nil
 	}
 	cr := f.cr
 	header, err := cr.peek(backendMessageHeaderLen)
 	if err != nil {
-		return nil, 0, translateEOFtoErrUnexpectedEOF(err)
+		return nil, translateEOFtoErrUnexpectedEOF(err)
 	}
 	if header[0] != batchType {
-		return nil, 0, nil
+		return nil, nil
 	}
 	firstLen, err := f.rawMessageSize(header)
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 	if _, err := cr.peek(firstLen); err != nil {
-		return nil, 0, translateEOFtoErrUnexpectedEOF(err)
+		return nil, translateEOFtoErrUnexpectedEOF(err)
 	}
+
+	if f.rawBatch == nil {
+		f.rawBatch = &rawBackendMessageBatch{}
+	}
+	batch := f.rawBatch
 	start := cr.rp
 	end := start + firstLen
-	count := 1
+	if cr.wp-end < backendMessageHeaderLen || firstLen >= maxBatchBytes || (*cr.buf)[end] != batchType {
+		batch.single = RawBackendMessage{reader: cr, start: start, end: end, kind: batchType}
+		batch.singleResult[0] = &batch.single
+		cr.rp = end
+		return batch.singleResult[:], nil
+	}
+
+	batch.single.body = nil
+	clear(batch.raw)
+	batch.raw = append(batch.raw[:0], RawBackendMessage{reader: cr, start: start, end: end, kind: batchType})
 	for cr.wp-end >= backendMessageHeaderLen && end-start < maxBatchBytes {
 		header := (*cr.buf)[end : end+backendMessageHeaderLen]
 		if header[0] != batchType {
@@ -63,11 +126,16 @@ func (f *Frontend) ReceiveRawBatch(batchType byte, maxBatchBytes int) ([]byte, i
 		if err != nil || n > cr.wp-end || n > maxBatchBytes-(end-start) {
 			break
 		}
+		batch.raw = append(batch.raw, RawBackendMessage{reader: cr, start: end, end: end + n, kind: batchType})
 		end += n
-		count++
+	}
+	clear(batch.messages)
+	batch.messages = slices.Grow(batch.messages[:0], len(batch.raw))[:len(batch.raw)]
+	for i := range batch.raw {
+		batch.messages[i] = &batch.raw[i]
 	}
 	cr.rp = end
-	return (*cr.buf)[start:end:end], count, nil
+	return batch.messages, nil
 }
 
 func (f *Frontend) rawMessageSize(header []byte) (int, error) {
