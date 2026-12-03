@@ -71,13 +71,6 @@ func NewFrontend(r io.Reader, w io.Writer) *Frontend {
 	return &Frontend{cr: cr, w: w, maxBodyLen: maxMessageBodyLen}
 }
 
-// NewFrontendWithReadBufferSize creates a Frontend with the given initial read
-// buffer size in bytes. The buffer can grow for larger messages. A nonpositive
-// size uses the same default as [NewFrontend].
-func NewFrontendWithReadBufferSize(r io.Reader, w io.Writer, size int) *Frontend {
-	return &Frontend{cr: newChunkReader(r, size), w: w, maxBodyLen: maxMessageBodyLen}
-}
-
 // Send sends a message to the backend (i.e. the server). The message is buffered until Flush is called. Any error
 // encountered will be returned from Flush.
 //
@@ -315,7 +308,7 @@ func translateEOFtoErrUnexpectedEOF(err error) error {
 }
 
 // Receive receives a message from the backend. The returned message is only valid
-// until the next call to Receive, ReceiveRaw, ReceiveRawBatch, or DecodeRawMessage.
+// until the next call to Receive, PeekMessageType, or ReceiveRawBatch.
 func (f *Frontend) Receive() (BackendMessage, error) {
 	if !f.partialMsg {
 		header, err := f.cr.Next(5)
