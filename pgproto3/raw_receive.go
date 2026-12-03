@@ -73,7 +73,7 @@ func (*RawDataRow) Backend() {}
 // Decode stores the DataRow body without decoding its columns.
 func (m *RawDataRow) Decode(body []byte) error {
 	raw := (*RawBackendMessage)(m)
-	raw.kind = DataRowMessageType
+	raw.kind = 'D'
 	return raw.Decode(body)
 }
 
@@ -88,7 +88,7 @@ func (m *RawDataRow) WireSize() int {
 }
 
 func (m *RawBackendMessage) asBackendMessage() BackendMessage {
-	if m.kind == DataRowMessageType {
+	if m.kind == 'D' {
 		return (*RawDataRow)(m)
 	}
 	return m
