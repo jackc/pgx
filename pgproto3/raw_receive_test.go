@@ -22,7 +22,8 @@ func TestFrontendReceiveRaw(t *testing.T) {
 	for range 2 {
 		raw, err := f.ReceiveRaw()
 		require.NoError(t, err)
-		require.IsType(t, &pgproto3.RawDataRow{}, raw)
+		require.IsType(t, &pgproto3.RawBackendMessage{}, raw)
+		assert.Equal(t, byte('D'), raw.(*pgproto3.RawBackendMessage).MessageType())
 		encoded, err := raw.Encode(nil)
 		require.NoError(t, err)
 		assert.Equal(t, row, encoded)
@@ -100,7 +101,8 @@ func TestFrontendReceiveRawLeavesPartialMessage(t *testing.T) {
 
 	raw, err := f.ReceiveRaw()
 	require.NoError(t, err)
-	require.IsType(t, &pgproto3.RawDataRow{}, raw)
+	require.IsType(t, &pgproto3.RawBackendMessage{}, raw)
+	assert.Equal(t, byte('D'), raw.(*pgproto3.RawBackendMessage).MessageType())
 	encoded, err := raw.Encode(nil)
 	require.NoError(t, err)
 	assert.Equal(t, row, encoded)
@@ -205,23 +207,31 @@ func TestFrontendReceiveRawMessageLargerThanReadBuffer(t *testing.T) {
 	f := pgproto3.NewFrontend(bytes.NewReader(row), io.Discard)
 	raw, err := f.ReceiveRaw()
 	require.NoError(t, err)
-	require.IsType(t, &pgproto3.RawDataRow{}, raw)
+	require.IsType(t, &pgproto3.RawBackendMessage{}, raw)
+	assert.Equal(t, byte('D'), raw.(*pgproto3.RawBackendMessage).MessageType())
 	encoded, err := raw.Encode(nil)
 	require.NoError(t, err)
 	assert.Equal(t, row, encoded)
 }
 
-func TestRawDataRowDecode(t *testing.T) {
+func TestRawBackendMessageDecode(t *testing.T) {
 	t.Parallel()
 
-	msg := &pgproto3.RawDataRow{}
-	row, err := (&pgproto3.DataRow{Values: [][]byte{[]byte("new")}}).Encode(nil)
+	row := []byte{'D', 0, 0, 0, 6, 0, 0}
+	f := pgproto3.NewFrontend(bytes.NewReader(row), io.Discard)
+	msg, err := f.ReceiveRaw()
 	require.NoError(t, err)
-	require.NoError(t, msg.Decode(row[5:]))
-	assert.Equal(t, len(row), msg.WireSize())
-	encoded, err := msg.Encode(nil)
+	require.IsType(t, &pgproto3.RawBackendMessage{}, msg)
+	raw := msg.(*pgproto3.RawBackendMessage)
+
+	newRow, err := (&pgproto3.DataRow{Values: [][]byte{[]byte("new")}}).Encode(nil)
 	require.NoError(t, err)
-	assert.Equal(t, row, encoded)
+	require.NoError(t, raw.Decode(newRow[5:]))
+	assert.Equal(t, byte('D'), raw.MessageType())
+	assert.Equal(t, len(newRow), raw.WireSize())
+	encoded, err := raw.Encode(nil)
+	require.NoError(t, err)
+	assert.Equal(t, newRow, encoded)
 }
 
 func TestFrontendReceiveRawOtherMessageType(t *testing.T) {
@@ -234,6 +244,7 @@ func TestFrontendReceiveRawOtherMessageType(t *testing.T) {
 	raw, err := f.ReceiveRaw()
 	require.NoError(t, err)
 	require.IsType(t, &pgproto3.RawBackendMessage{}, raw)
+	assert.Equal(t, byte('C'), raw.(*pgproto3.RawBackendMessage).MessageType())
 	encoded, err := raw.Encode(nil)
 	require.NoError(t, err)
 	assert.Equal(t, wire, encoded)
