@@ -55,6 +55,11 @@ func (m *RawBackendMessage) Encode(dst []byte) ([]byte, error) {
 	return finishMessage(dst, sp)
 }
 
+// MessageType returns the message's PostgreSQL wire type byte.
+func (m *RawBackendMessage) MessageType() byte {
+	return m.kind
+}
+
 // WireSize returns the byte length of the encoded message, including the header.
 func (m *RawBackendMessage) WireSize() int {
 	if m.reader != nil {
@@ -63,38 +68,8 @@ func (m *RawBackendMessage) WireSize() int {
 	return backendMessageHeaderLen + len(m.body)
 }
 
-// RawDataRow is a DataRow whose column data has not been decoded.
-type RawDataRow RawBackendMessage
-
-// Backend identifies this message as sendable by the PostgreSQL backend.
-func (*RawDataRow) Backend() {}
-
-// Decode stores the DataRow body without decoding its columns.
-func (m *RawDataRow) Decode(body []byte) error {
-	raw := (*RawBackendMessage)(m)
-	raw.kind = 'D'
-	return raw.Decode(body)
-}
-
-// Encode appends the DataRow, including its type and length header, to dst.
-func (m *RawDataRow) Encode(dst []byte) ([]byte, error) {
-	return (*RawBackendMessage)(m).Encode(dst)
-}
-
-// WireSize returns the byte length of the encoded DataRow, including the header.
-func (m *RawDataRow) WireSize() int {
-	return (*RawBackendMessage)(m).WireSize()
-}
-
-func (m *RawBackendMessage) asBackendMessage() BackendMessage {
-	if m.kind == 'D' {
-		return (*RawDataRow)(m)
-	}
-	return m
-}
-
 // ReceiveRaw reads one backend message without decoding its body.
-// A DataRow is returned as *RawDataRow. Other types are returned as *RawBackendMessage.
+// It returns a *RawBackendMessage.
 // The message borrows frontend storage until the next call to Receive, PeekMessageType, or ReceiveRaw.
 // Encode appends the original type, length, and body.
 //
@@ -126,7 +101,7 @@ func (f *Frontend) ReceiveRaw() (BackendMessage, error) {
 		f.rawMessage = &RawBackendMessage{}
 	}
 	*f.rawMessage = RawBackendMessage{reader: cr, start: cr.rp - size, end: cr.rp, kind: kind}
-	return f.rawMessage.asBackendMessage(), nil
+	return f.rawMessage, nil
 }
 
 func (f *Frontend) rawMessageSize(header []byte) (int, error) {
