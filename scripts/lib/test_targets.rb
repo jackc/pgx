@@ -38,7 +38,7 @@ module TestTargets
     "'" + value.gsub(/[\\']/) { |char| "\\#{char}" } + "'"
   end
 
-  # "pg14".."pg18", "crdb" — the order ./test.sh all runs them in.
+  # "pg15".."pg19", "crdb" — the order ./test.sh all runs them in.
   def names = DevPaths::PG_MAJORS.map { |m| "pg#{m}" } + ["crdb"]
 
   def default = "pg#{DevPaths::DEFAULT_PG_MAJOR}"
