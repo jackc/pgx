@@ -20,7 +20,7 @@ func TestFrontendReceiveRaw(t *testing.T) {
 	f := pgproto3.NewFrontend(bytes.NewReader(wire), io.Discard)
 
 	for range 2 {
-		raw, err := f.ReceiveRaw('D')
+		raw, err := f.ReceiveRaw()
 		require.NoError(t, err)
 		require.IsType(t, &pgproto3.RawDataRow{}, raw)
 		encoded, err := raw.Encode(nil)
@@ -28,9 +28,9 @@ func TestFrontendReceiveRaw(t *testing.T) {
 		assert.Equal(t, row, encoded)
 	}
 
-	raw, err := f.ReceiveRaw('D')
+	kind, err := f.PeekMessageType()
 	require.NoError(t, err)
-	assert.Nil(t, raw)
+	assert.Equal(t, byte('Z'), kind)
 
 	msg, err := f.Receive()
 	require.NoError(t, err)
@@ -70,7 +70,7 @@ func TestFrontendReceiveRawLeavesAuthenticationForTypedReceive(t *testing.T) {
 	require.NoError(t, err)
 	frontend := pgproto3.NewFrontend(bytes.NewReader(wire), io.Discard)
 
-	raw, err := frontend.ReceiveRaw('R')
+	raw, err := frontend.ReceiveRaw()
 	require.NoError(t, err)
 	require.Nil(t, raw)
 	assert.Equal(t, uint32(pgproto3.AuthTypeOk), frontend.GetAuthType())
@@ -98,14 +98,14 @@ func TestFrontendReceiveRawLeavesPartialMessage(t *testing.T) {
 	server.push(append(bytes.Clone(row), row[:5]...))
 	f := pgproto3.NewFrontend(server, io.Discard)
 
-	raw, err := f.ReceiveRaw('D')
+	raw, err := f.ReceiveRaw()
 	require.NoError(t, err)
 	require.IsType(t, &pgproto3.RawDataRow{}, raw)
 	encoded, err := raw.Encode(nil)
 	require.NoError(t, err)
 	assert.Equal(t, row, encoded)
 
-	_, err = f.ReceiveRaw('D')
+	_, err = f.ReceiveRaw()
 	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
 	server.push(row[5:])
 	msg, err := f.Receive()
@@ -126,7 +126,7 @@ func TestFrontendReceiveRawDefersToInterruptedTypedReceive(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, byte('Z'), kind)
 
-	raw, err := f.ReceiveRaw('Z')
+	raw, err := f.ReceiveRaw()
 	require.NoError(t, err)
 	assert.Nil(t, raw)
 
@@ -144,7 +144,7 @@ func TestFrontendReceiveRawDefersToActiveTracer(t *testing.T) {
 	var trace bytes.Buffer
 	f.Trace(&trace, pgproto3.TracerOptions{SuppressTimestamps: true})
 
-	raw, err := f.ReceiveRaw('Z')
+	raw, err := f.ReceiveRaw()
 	require.NoError(t, err)
 	assert.Nil(t, raw)
 
@@ -167,7 +167,7 @@ func TestFrontendReceiveRawInvalidMessageLength(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			f := pgproto3.NewFrontend(bytes.NewReader(tt.wire), io.Discard)
-			raw, err := f.ReceiveRaw('D')
+			raw, err := f.ReceiveRaw()
 			assert.Nil(t, raw)
 			assert.ErrorContains(t, err, "invalid message length")
 		})
@@ -178,7 +178,7 @@ func TestFrontendReceiveRawUnexpectedEOF(t *testing.T) {
 	t.Parallel()
 
 	f := pgproto3.NewFrontend(bytes.NewReader([]byte{'D', 0, 0, 0}), io.Discard)
-	raw, err := f.ReceiveRaw('D')
+	raw, err := f.ReceiveRaw()
 	assert.Nil(t, raw)
 	assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
 }
@@ -189,7 +189,7 @@ func TestFrontendReceiveRawExceededMaxBodyLen(t *testing.T) {
 	f := pgproto3.NewFrontend(bytes.NewReader([]byte{'D', 0, 0, 0, 7}), io.Discard)
 	f.SetMaxBodyLen(2)
 
-	raw, err := f.ReceiveRaw('D')
+	raw, err := f.ReceiveRaw()
 	assert.Nil(t, raw)
 	var bodyLenErr *pgproto3.ExceededMaxBodyLenErr
 	require.ErrorAs(t, err, &bodyLenErr)
@@ -203,7 +203,7 @@ func TestFrontendReceiveRawMessageLargerThanReadBuffer(t *testing.T) {
 	row, err := (&pgproto3.DataRow{Values: [][]byte{bytes.Repeat([]byte("x"), 16<<10)}}).Encode(nil)
 	require.NoError(t, err)
 	f := pgproto3.NewFrontend(bytes.NewReader(row), io.Discard)
-	raw, err := f.ReceiveRaw('D')
+	raw, err := f.ReceiveRaw()
 	require.NoError(t, err)
 	require.IsType(t, &pgproto3.RawDataRow{}, raw)
 	encoded, err := raw.Encode(nil)
@@ -231,7 +231,7 @@ func TestFrontendReceiveRawOtherMessageType(t *testing.T) {
 	require.NoError(t, err)
 	f := pgproto3.NewFrontend(bytes.NewReader(wire), io.Discard)
 
-	raw, err := f.ReceiveRaw('C')
+	raw, err := f.ReceiveRaw()
 	require.NoError(t, err)
 	require.IsType(t, &pgproto3.RawBackendMessage{}, raw)
 	encoded, err := raw.Encode(nil)
@@ -292,7 +292,7 @@ func BenchmarkFrontendForwardDataRows(b *testing.B) {
 				if err != nil || kind != 'D' {
 					b.Fatalf("peek message type: kind=%q, err=%v", kind, err)
 				}
-				msg, err := f.ReceiveRaw(kind)
+				msg, err := f.ReceiveRaw()
 				if err != nil || msg == nil {
 					b.Fatalf("receive raw message: msg=%v, err=%v", msg, err)
 				}

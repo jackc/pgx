@@ -93,16 +93,16 @@ func (m *RawBackendMessage) asBackendMessage() BackendMessage {
 	return m
 }
 
-// ReceiveRaw reads one backend message of the requested type without decoding its body.
+// ReceiveRaw reads one backend message without decoding its body.
 // A DataRow is returned as *RawDataRow. Other types are returned as *RawBackendMessage.
 // The message borrows frontend storage until the next call to Receive, PeekMessageType, or ReceiveRaw.
 // Encode appends the original type, length, and body.
 //
-// If the next message has a different type, the caller requested authentication messages ('R'), tracing is active,
-// or Receive has a partial message, ReceiveRaw returns a nil message and nil error without consuming
-// the pending message. Call [Frontend.Receive] in that case.
-func (f *Frontend) ReceiveRaw(expectedType byte) (BackendMessage, error) {
-	if expectedType == 'R' || f.tracer != nil || f.partialMsg {
+// If the next message is an authentication message, tracing is active, or Receive has a partial
+// message, ReceiveRaw returns a nil message and nil error without consuming the pending message.
+// Call [Frontend.Receive] in that case.
+func (f *Frontend) ReceiveRaw() (BackendMessage, error) {
+	if f.tracer != nil || f.partialMsg {
 		return nil, nil
 	}
 	cr := f.cr
@@ -110,7 +110,8 @@ func (f *Frontend) ReceiveRaw(expectedType byte) (BackendMessage, error) {
 	if err != nil {
 		return nil, translateEOFtoErrUnexpectedEOF(err)
 	}
-	if header[0] != expectedType {
+	kind := header[0]
+	if kind == 'R' {
 		return nil, nil
 	}
 	size, err := f.rawMessageSize(header)
@@ -124,7 +125,7 @@ func (f *Frontend) ReceiveRaw(expectedType byte) (BackendMessage, error) {
 	if f.rawMessage == nil {
 		f.rawMessage = &RawBackendMessage{}
 	}
-	*f.rawMessage = RawBackendMessage{reader: cr, start: cr.rp - size, end: cr.rp, kind: expectedType}
+	*f.rawMessage = RawBackendMessage{reader: cr, start: cr.rp - size, end: cr.rp, kind: kind}
 	return f.rawMessage.asBackendMessage(), nil
 }
 
