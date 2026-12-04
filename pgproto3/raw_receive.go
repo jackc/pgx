@@ -2,11 +2,15 @@ package pgproto3
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
 )
 
 const backendMessageHeaderLen = 5
+
+// ErrRawReceiveUnavailable indicates that the pending message must be read with [Frontend.Receive].
+var ErrRawReceiveUnavailable = errors.New("raw receive unavailable")
 
 // PeekMessageType returns the type of the next backend message without consuming it. If Receive has already read
 // part of a message, PeekMessageType returns the type of that message. The peek may read from the connection to fill
@@ -74,11 +78,10 @@ func (m *RawBackendMessage) WireSize() int {
 // Encode appends the original type, length, and body.
 //
 // If the next message is an authentication message, tracing is active, or Receive has a partial
-// message, ReceiveRaw returns a nil message and nil error without consuming the pending message.
-// Call [Frontend.Receive] in that case.
+// message, ReceiveRaw returns [ErrRawReceiveUnavailable] without consuming the pending message.
 func (f *Frontend) ReceiveRaw() (BackendMessage, error) {
 	if f.tracer != nil || f.partialMsg {
-		return nil, nil
+		return nil, ErrRawReceiveUnavailable
 	}
 	cr := f.cr
 	header, err := cr.peek(backendMessageHeaderLen)
@@ -87,7 +90,7 @@ func (f *Frontend) ReceiveRaw() (BackendMessage, error) {
 	}
 	kind := header[0]
 	if kind == 'R' {
-		return nil, nil
+		return nil, ErrRawReceiveUnavailable
 	}
 	size, err := f.rawMessageSize(header)
 	if err != nil {

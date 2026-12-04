@@ -72,7 +72,7 @@ func TestFrontendReceiveRawLeavesAuthenticationForTypedReceive(t *testing.T) {
 	frontend := pgproto3.NewFrontend(bytes.NewReader(wire), io.Discard)
 
 	raw, err := frontend.ReceiveRaw()
-	require.NoError(t, err)
+	require.ErrorIs(t, err, pgproto3.ErrRawReceiveUnavailable)
 	require.Nil(t, raw)
 	assert.Equal(t, uint32(pgproto3.AuthTypeOk), frontend.GetAuthType())
 
@@ -129,7 +129,7 @@ func TestFrontendReceiveRawDefersToInterruptedTypedReceive(t *testing.T) {
 	assert.Equal(t, byte('Z'), kind)
 
 	raw, err := f.ReceiveRaw()
-	require.NoError(t, err)
+	require.ErrorIs(t, err, pgproto3.ErrRawReceiveUnavailable)
 	assert.Nil(t, raw)
 
 	server.push([]byte{'I'})
@@ -147,7 +147,7 @@ func TestFrontendReceiveRawDefersToActiveTracer(t *testing.T) {
 	f.Trace(&trace, pgproto3.TracerOptions{SuppressTimestamps: true})
 
 	raw, err := f.ReceiveRaw()
-	require.NoError(t, err)
+	require.ErrorIs(t, err, pgproto3.ErrRawReceiveUnavailable)
 	assert.Nil(t, raw)
 
 	msg, err := f.Receive()
