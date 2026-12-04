@@ -10,32 +10,27 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestFrontendReceiveRawBatch(t *testing.T) {
+func TestFrontendReceiveRaw(t *testing.T) {
 	t.Parallel()
 
 	row, err := (&pgproto3.DataRow{Values: [][]byte{[]byte("row")}}).Encode(nil)
 	require.NoError(t, err)
 	ready := []byte{'Z', 0, 0, 0, 5, 'I'}
-	wire := append(bytes.Repeat(row, 3), ready...)
+	wire := append(bytes.Repeat(row, 2), ready...)
 	f := pgproto3.NewFrontend(bytes.NewReader(wire), io.Discard)
 
-	batch, err := f.ReceiveRawBatch('D', 2*len(row))
-	require.NoError(t, err)
-	require.Len(t, batch, 2)
-	for _, msg := range batch {
-		assert.IsType(t, &pgproto3.RawDataRow{}, msg)
+	for range 2 {
+		raw, err := f.ReceiveRaw('D')
+		require.NoError(t, err)
+		require.IsType(t, &pgproto3.RawDataRow{}, raw)
+		encoded, err := raw.Encode(nil)
+		require.NoError(t, err)
+		assert.Equal(t, row, encoded)
 	}
-	assert.Equal(t, wire[:2*len(row)], encodeRawMessages(t, batch))
 
-	batch, err = f.ReceiveRawBatch('D', len(wire))
+	raw, err := f.ReceiveRaw('D')
 	require.NoError(t, err)
-	require.Len(t, batch, 1)
-	assert.IsType(t, &pgproto3.RawDataRow{}, batch[0])
-	assert.Equal(t, row, encodeRawMessages(t, batch))
-
-	batch, err = f.ReceiveRawBatch('D', len(wire))
-	require.NoError(t, err)
-	require.Nil(t, batch)
+	assert.Nil(t, raw)
 
 	msg, err := f.Receive()
 	require.NoError(t, err)
@@ -67,7 +62,7 @@ func TestFrontendPeekMessageTypeLeavesAuthenticationPending(t *testing.T) {
 	assert.Equal(t, 1, bytes.Count(trace.Bytes(), []byte("AuthenticationSASL")))
 }
 
-func TestFrontendReceiveRawBatchLeavesAuthenticationForTypedReceive(t *testing.T) {
+func TestFrontendReceiveRawLeavesAuthenticationForTypedReceive(t *testing.T) {
 	t.Parallel()
 
 	challenge := &pgproto3.AuthenticationSASL{AuthMechanisms: []string{"SCRAM-SHA-256"}}
@@ -75,7 +70,7 @@ func TestFrontendReceiveRawBatchLeavesAuthenticationForTypedReceive(t *testing.T
 	require.NoError(t, err)
 	frontend := pgproto3.NewFrontend(bytes.NewReader(wire), io.Discard)
 
-	raw, err := frontend.ReceiveRawBatch('R', len(wire))
+	raw, err := frontend.ReceiveRaw('R')
 	require.NoError(t, err)
 	require.Nil(t, raw)
 	assert.Equal(t, uint32(pgproto3.AuthTypeOk), frontend.GetAuthType())
@@ -95,7 +90,7 @@ func TestFrontendReceiveRawBatchLeavesAuthenticationForTypedReceive(t *testing.T
 	assert.Equal(t, reply, got)
 }
 
-func TestFrontendReceiveRawBatchLeavesPartialMessage(t *testing.T) {
+func TestFrontendReceiveRawLeavesPartialMessage(t *testing.T) {
 	t.Parallel()
 
 	row := []byte{'D', 0, 0, 0, 6, 0, 0}
@@ -103,12 +98,14 @@ func TestFrontendReceiveRawBatchLeavesPartialMessage(t *testing.T) {
 	server.push(append(bytes.Clone(row), row[:5]...))
 	f := pgproto3.NewFrontend(server, io.Discard)
 
-	batch, err := f.ReceiveRawBatch('D', 4096)
+	raw, err := f.ReceiveRaw('D')
 	require.NoError(t, err)
-	require.Len(t, batch, 1)
-	assert.Equal(t, row, encodeRawMessages(t, batch))
+	require.IsType(t, &pgproto3.RawDataRow{}, raw)
+	encoded, err := raw.Encode(nil)
+	require.NoError(t, err)
+	assert.Equal(t, row, encoded)
 
-	_, err = f.ReceiveRawBatch('D', 0)
+	_, err = f.ReceiveRaw('D')
 	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
 	server.push(row[5:])
 	msg, err := f.Receive()
@@ -129,7 +126,7 @@ func TestFrontendReceiveRawDefersToInterruptedTypedReceive(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, byte('Z'), kind)
 
-	raw, err := f.ReceiveRawBatch('Z', 4096)
+	raw, err := f.ReceiveRaw('Z')
 	require.NoError(t, err)
 	assert.Nil(t, raw)
 
@@ -147,7 +144,7 @@ func TestFrontendReceiveRawDefersToActiveTracer(t *testing.T) {
 	var trace bytes.Buffer
 	f.Trace(&trace, pgproto3.TracerOptions{SuppressTimestamps: true})
 
-	raw, err := f.ReceiveRawBatch('Z', 0)
+	raw, err := f.ReceiveRaw('Z')
 	require.NoError(t, err)
 	assert.Nil(t, raw)
 
@@ -170,7 +167,7 @@ func TestFrontendReceiveRawInvalidMessageLength(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			f := pgproto3.NewFrontend(bytes.NewReader(tt.wire), io.Discard)
-			raw, err := f.ReceiveRawBatch('D', 0)
+			raw, err := f.ReceiveRaw('D')
 			assert.Nil(t, raw)
 			assert.ErrorContains(t, err, "invalid message length")
 		})
@@ -181,7 +178,7 @@ func TestFrontendReceiveRawUnexpectedEOF(t *testing.T) {
 	t.Parallel()
 
 	f := pgproto3.NewFrontend(bytes.NewReader([]byte{'D', 0, 0, 0}), io.Discard)
-	raw, err := f.ReceiveRawBatch('D', 0)
+	raw, err := f.ReceiveRaw('D')
 	assert.Nil(t, raw)
 	assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
 }
@@ -192,7 +189,7 @@ func TestFrontendReceiveRawExceededMaxBodyLen(t *testing.T) {
 	f := pgproto3.NewFrontend(bytes.NewReader([]byte{'D', 0, 0, 0, 7}), io.Discard)
 	f.SetMaxBodyLen(2)
 
-	raw, err := f.ReceiveRawBatch('D', 0)
+	raw, err := f.ReceiveRaw('D')
 	assert.Nil(t, raw)
 	var bodyLenErr *pgproto3.ExceededMaxBodyLenErr
 	require.ErrorAs(t, err, &bodyLenErr)
@@ -206,10 +203,12 @@ func TestFrontendReceiveRawMessageLargerThanReadBuffer(t *testing.T) {
 	row, err := (&pgproto3.DataRow{Values: [][]byte{bytes.Repeat([]byte("x"), 16<<10)}}).Encode(nil)
 	require.NoError(t, err)
 	f := pgproto3.NewFrontend(bytes.NewReader(row), io.Discard)
-	raw, err := f.ReceiveRawBatch('D', 1)
+	raw, err := f.ReceiveRaw('D')
 	require.NoError(t, err)
-	require.Len(t, raw, 1)
-	assert.Equal(t, row, encodeRawMessages(t, raw))
+	require.IsType(t, &pgproto3.RawDataRow{}, raw)
+	encoded, err := raw.Encode(nil)
+	require.NoError(t, err)
+	assert.Equal(t, row, encoded)
 }
 
 func TestRawDataRowDecode(t *testing.T) {
@@ -225,33 +224,19 @@ func TestRawDataRowDecode(t *testing.T) {
 	assert.Equal(t, row, encoded)
 }
 
-func TestFrontendReceiveRawBatchPreservesOtherMessageTypes(t *testing.T) {
+func TestFrontendReceiveRawOtherMessageType(t *testing.T) {
 	t.Parallel()
 
-	completion, err := (&pgproto3.CommandComplete{CommandTag: []byte("SELECT 1")}).Encode(nil)
+	wire, err := (&pgproto3.CommandComplete{CommandTag: []byte("SELECT 1")}).Encode(nil)
 	require.NoError(t, err)
-	wire := bytes.Repeat(completion, 2)
 	f := pgproto3.NewFrontend(bytes.NewReader(wire), io.Discard)
 
-	batch, err := f.ReceiveRawBatch('C', len(wire))
+	raw, err := f.ReceiveRaw('C')
 	require.NoError(t, err)
-	require.Len(t, batch, 2)
-	for _, msg := range batch {
-		assert.IsType(t, &pgproto3.RawBackendMessage{}, msg)
-	}
-	assert.Equal(t, wire, encodeRawMessages(t, batch))
-}
-
-func encodeRawMessages(t *testing.T, messages []pgproto3.BackendMessage) []byte {
-	t.Helper()
-
-	var encoded []byte
-	for _, msg := range messages {
-		var err error
-		encoded, err = msg.Encode(encoded)
-		require.NoError(t, err)
-	}
-	return encoded
+	require.IsType(t, &pgproto3.RawBackendMessage{}, raw)
+	encoded, err := raw.Encode(nil)
+	require.NoError(t, err)
+	assert.Equal(t, wire, encoded)
 }
 
 func BenchmarkFrontendForwardDataRows(b *testing.B) {
@@ -292,7 +277,7 @@ func BenchmarkFrontendForwardDataRows(b *testing.B) {
 		}
 	})
 
-	b.Run("raw_batch", func(b *testing.B) {
+	b.Run("raw", func(b *testing.B) {
 		reader := bytes.NewReader(wire)
 		f := pgproto3.NewFrontend(reader, io.Discard)
 		buf := make([]byte, 0, len(wire))
@@ -302,22 +287,19 @@ func BenchmarkFrontendForwardDataRows(b *testing.B) {
 		for b.Loop() {
 			reader.Reset(wire)
 			buf = buf[:0]
-			for n := 0; n < rows; {
+			for range rows {
 				kind, err := f.PeekMessageType()
 				if err != nil || kind != 'D' {
 					b.Fatalf("peek message type: kind=%q, err=%v", kind, err)
 				}
-				batch, err := f.ReceiveRawBatch(kind, 10<<10)
-				if err != nil || len(batch) == 0 {
-					b.Fatalf("receive batch: count=%d, err=%v", len(batch), err)
+				msg, err := f.ReceiveRaw(kind)
+				if err != nil || msg == nil {
+					b.Fatalf("receive raw message: msg=%v, err=%v", msg, err)
 				}
-				for _, msg := range batch {
-					buf, err = msg.Encode(buf)
-					if err != nil {
-						b.Fatal(err)
-					}
+				buf, err = msg.Encode(buf)
+				if err != nil {
+					b.Fatal(err)
 				}
-				n += len(batch)
 			}
 		}
 		if !bytes.Equal(buf, wire) {
