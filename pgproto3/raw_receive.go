@@ -4,7 +4,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
-	"slices"
 )
 
 const backendMessageHeaderLen = 5
@@ -94,26 +93,16 @@ func (m *RawBackendMessage) asBackendMessage() BackendMessage {
 	return m
 }
 
-type rawBackendMessageBatch struct {
-	single       RawBackendMessage
-	singleResult [1]BackendMessage
-	raw          []RawBackendMessage
-	messages     []BackendMessage
-}
-
-// ReceiveRawBatch reads consecutive complete backend messages of the given type. It may read from the connection to
-// complete the first message. Additional messages must already be in the read buffer and fit within maxBatchBytes.
-// The first message is included even if it exceeds maxBatchBytes. A nonpositive maxBatchBytes disables batching.
-//
-// DataRows are returned as *RawDataRow. Other types are returned as *RawBackendMessage. The slice and
-// its messages borrow frontend storage until the next call to Receive, PeekMessageType, or ReceiveRawBatch.
-// Encode appends each message's original type, length, and undecoded body.
+// ReceiveRaw reads one backend message of the requested type without decoding its body.
+// A DataRow is returned as *RawDataRow. Other types are returned as *RawBackendMessage.
+// The message borrows frontend storage until the next call to Receive, PeekMessageType, or ReceiveRaw.
+// Encode appends the original type, length, and body.
 //
 // If the next message has a different type, the caller requested authentication messages ('R'), tracing is active,
-// or Receive has a partial message, ReceiveRawBatch returns a nil slice and nil error without consuming
+// or Receive has a partial message, ReceiveRaw returns a nil message and nil error without consuming
 // the pending message. Call [Frontend.Receive] in that case.
-func (f *Frontend) ReceiveRawBatch(batchType byte, maxBatchBytes int) ([]BackendMessage, error) {
-	if batchType == 'R' || f.tracer != nil || f.partialMsg {
+func (f *Frontend) ReceiveRaw(expectedType byte) (BackendMessage, error) {
+	if expectedType == 'R' || f.tracer != nil || f.partialMsg {
 		return nil, nil
 	}
 	cr := f.cr
@@ -121,52 +110,22 @@ func (f *Frontend) ReceiveRawBatch(batchType byte, maxBatchBytes int) ([]Backend
 	if err != nil {
 		return nil, translateEOFtoErrUnexpectedEOF(err)
 	}
-	if header[0] != batchType {
+	if header[0] != expectedType {
 		return nil, nil
 	}
-	firstLen, err := f.rawMessageSize(header)
+	size, err := f.rawMessageSize(header)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := cr.peek(firstLen); err != nil {
+	if _, err := cr.Next(size); err != nil {
 		return nil, translateEOFtoErrUnexpectedEOF(err)
 	}
 
-	if f.rawBatch == nil {
-		f.rawBatch = &rawBackendMessageBatch{}
+	if f.rawMessage == nil {
+		f.rawMessage = &RawBackendMessage{}
 	}
-	batch := f.rawBatch
-	start := cr.rp
-	end := start + firstLen
-	if cr.wp-end < backendMessageHeaderLen || firstLen >= maxBatchBytes || (*cr.buf)[end] != batchType {
-		batch.single = RawBackendMessage{reader: cr, start: start, end: end, kind: batchType}
-		batch.singleResult[0] = batch.single.asBackendMessage()
-		cr.rp = end
-		return batch.singleResult[:], nil
-	}
-
-	batch.single.body = nil
-	clear(batch.raw)
-	batch.raw = append(batch.raw[:0], RawBackendMessage{reader: cr, start: start, end: end, kind: batchType})
-	for cr.wp-end >= backendMessageHeaderLen && end-start < maxBatchBytes {
-		header := (*cr.buf)[end : end+backendMessageHeaderLen]
-		if header[0] != batchType {
-			break
-		}
-		n, err := f.rawMessageSize(header)
-		if err != nil || n > cr.wp-end || n > maxBatchBytes-(end-start) {
-			break
-		}
-		batch.raw = append(batch.raw, RawBackendMessage{reader: cr, start: end, end: end + n, kind: batchType})
-		end += n
-	}
-	clear(batch.messages)
-	batch.messages = slices.Grow(batch.messages[:0], len(batch.raw))[:len(batch.raw)]
-	for i := range batch.raw {
-		batch.messages[i] = batch.raw[i].asBackendMessage()
-	}
-	cr.rp = end
-	return batch.messages, nil
+	*f.rawMessage = RawBackendMessage{reader: cr, start: cr.rp - size, end: cr.rp, kind: expectedType}
+	return f.rawMessage.asBackendMessage(), nil
 }
 
 func (f *Frontend) rawMessageSize(header []byte) (int, error) {
