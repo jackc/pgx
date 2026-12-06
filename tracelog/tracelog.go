@@ -138,8 +138,19 @@ type TraceLog struct {
 	Logger   Logger
 	LogLevel LogLevel
 
+	// QuerySuccessLogLevel is the level at which a successfully completed Query is logged. Defaults to
+	// LogLevelInfo if unset (the zero value).
+	QuerySuccessLogLevel LogLevel
+
 	Config           *TraceLogConfig
 	ensureConfigOnce sync.Once
+}
+
+func (tl *TraceLog) querySuccessLogLevel() LogLevel {
+	if tl.QuerySuccessLogLevel == 0 {
+		return LogLevelInfo
+	}
+	return tl.QuerySuccessLogLevel
 }
 
 // ensureConfig initializes the Config field with default values if it is nil.
@@ -193,8 +204,9 @@ func (tl *TraceLog) TraceQueryEnd(ctx context.Context, conn *pgx.Conn, data pgx.
 		return
 	}
 
-	if tl.shouldLog(LogLevelInfo) {
-		tl.log(ctx, conn, LogLevelInfo, "Query", map[string]any{"sql": queryData.sql, "args": logQueryArgs(queryData.args), tl.Config.TimeKey: interval, "commandTag": data.CommandTag.String()})
+	lvl := tl.querySuccessLogLevel()
+	if tl.shouldLog(lvl) {
+		tl.log(ctx, conn, lvl, "Query", map[string]any{"sql": queryData.sql, "args": logQueryArgs(queryData.args), tl.Config.TimeKey: interval, "commandTag": data.CommandTag.String()})
 	}
 }
 
