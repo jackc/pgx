@@ -3,6 +3,7 @@ package pgx_test
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/url"
 	"os"
@@ -94,8 +95,17 @@ func mockConnect2Sessions(t *testing.T, payloads ...string) *pgmock.Connections 
 			if payload != "" {
 				steps = append(steps, pgmock.SendMessage(&pgproto3.NotificationResponse{Channel: "setup", Payload: payload}))
 			}
-			steps = append(steps, pgmock.SendMessage(&pgproto3.ReadyForQuery{TxStatus: 'I'}), pgmock.WaitForClose())
-			return (&pgmock.Script{Steps: steps}).Run(pgproto3.NewBackend(c, c))
+			steps = append(steps, pgmock.SendMessage(&pgproto3.ReadyForQuery{TxStatus: 'I'}))
+			if err := (&pgmock.Script{Steps: steps}).Run(pgproto3.NewBackend(c, c)); err != nil {
+				return err
+			}
+			// An expired pool deadline can interrupt the Terminate frame.
+			// Drain the transport until close without requiring a complete frame.
+			_, err := io.Copy(io.Discard, c)
+			if errors.Is(err, io.ErrClosedPipe) {
+				return nil
+			}
+			return err
 		}})
 	}
 	return s
@@ -201,6 +211,64 @@ func TestConnect2CleanupAndSetupNotifications(t *testing.T) {
 	})
 	require.ErrorIs(t, err, sentinel)
 	require.True(t, low.IsClosed())
+}
+
+func TestConnect2PoolAdmissionTimeout(t *testing.T) {
+	shortTimeout := 100 * time.Millisecond
+	for _, tc := range []struct {
+		name    string
+		timeout *time.Duration
+	}{
+		{"default", nil},
+		{"disabled", new(time.Duration)},
+		{"expires during admission", &shortTimeout},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			s := mockConnect2Sessions(t, "")
+			var creationDeadline, admissionDeadline time.Time
+			var admitted *pgx.Conn
+			pool, err := pgxpool.New2(ctx, "host=192.0.2.1 user=test sslmode=disable", pgxpool.Options{
+				ConnectTimeout: tc.timeout,
+				Connection: pgx.ConnectOptions2{
+					ConnectOptions2: pgconn.ConnectOptions2{DialFunc: s.Dial},
+					ConnOptions: pgx.ConnOptions{AfterConnect: func(ctx context.Context, _ *pgx.Conn) error {
+						creationDeadline, _ = ctx.Deadline()
+						return nil
+					}},
+				},
+				AfterConnect: func(ctx context.Context, c *pgx.Conn) error {
+					admitted = c
+					admissionDeadline, _ = ctx.Deadline()
+					if tc.timeout != nil && *tc.timeout > 0 {
+						if admissionDeadline.IsZero() || time.Until(admissionDeadline) > *tc.timeout {
+							return errors.New("missing pool timeout")
+						}
+						// A hook returning nil after expiration must not admit the session.
+						<-ctx.Done()
+					}
+					return nil
+				},
+			})
+			require.NoError(t, err)
+			defer pool.Close()
+			conn, err := pool.Acquire(ctx)
+			if conn != nil {
+				conn.Release()
+			}
+			if tc.timeout != nil && *tc.timeout > 0 {
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+				require.NotNil(t, admitted)
+				require.True(t, admitted.IsClosed())
+				require.Zero(t, pool.Stat().TotalConns())
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, tc.timeout != nil, admissionDeadline.IsZero())
+			}
+			require.Equal(t, creationDeadline, admissionDeadline)
+		})
+	}
 }
 
 func TestConnect2PoolAndStdlibRefresh(t *testing.T) {
