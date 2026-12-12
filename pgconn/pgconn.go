@@ -451,6 +451,13 @@ func connectAttempt(ctx context.Context, config *connectionRuntime, connectConfi
 			return nil, newPerDialConnectError("AfterNetConnect failed", errors.New("nil connection"))
 		}
 		pgConn.conn = wrapped
+		if legacy != nil {
+			// Legacy startup and authentication used the Config as modified by AfterNetConnect.
+			config = legacyRuntime(legacy)
+			pgConn.runtime = config
+			pgConn.connectionInfo.User = config.User
+			pgConn.connectionInfo.Database = config.Database
+		}
 	}
 
 	// Use a deadline-only watcher during connect. The application-supplied
