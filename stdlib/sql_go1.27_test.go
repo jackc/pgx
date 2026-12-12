@@ -361,6 +361,10 @@ type unregisteredInt64Slice []int64
 func TestScanSQLScannerIsTransparent(t *testing.T) {
 	m := pgtype.NewMap()
 
+	unsupportedOnCockroachDB := map[string]string{
+		"select int4range(1, 5)": "Server does not support int4range",
+	}
+
 	testWithAllQueryExecModes(t, func(t *testing.T, db *sql.DB) {
 		for _, tt := range []struct {
 			query string
@@ -384,6 +388,10 @@ func TestScanSQLScannerIsTransparent(t *testing.T) {
 		} {
 			direct := tt.dst()
 			t.Run(fmt.Sprintf("%s into %T", tt.query, direct), func(t *testing.T) {
+				if msg, ok := unsupportedOnCockroachDB[tt.query]; ok {
+					skipCockroachDB(t, db, msg)
+				}
+
 				err := db.QueryRow(tt.query).Scan(direct)
 				require.NoError(t, err)
 
