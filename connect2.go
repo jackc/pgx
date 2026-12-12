@@ -11,20 +11,27 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-// ConnOptions supplies pgx execution and initialization settings. Nil scalar
-// pointers use the string extension or its default; pointers preserve explicit
-// zero capacities. Values are captured when a connection or adapter is created.
-type ConnOptions struct {
+// ConnectOptions2 combines physical connection options with pgx execution and
+// initialization settings. Nil pointers use the connection string or its defaults.
+// Explicit values override the string, including zero cache capacities.
+// Values are captured when a connection or adapter is created.
+type ConnectOptions2 struct {
+	pgconn.ConnectOptions2
+
 	StatementCacheCapacity   *int
 	DescriptionCacheCapacity *int
 	DefaultQueryExecMode     *QueryExecMode
 	Tracer                   QueryTracer
-	AfterConnect             func(context.Context, *Conn) error
+
+	// AfterConnect runs after the embedded pgconn.ConnectOptions2.AfterConnect
+	// hook and pgx cache initialization. Returning an error closes the connection.
+	AfterConnect func(context.Context, *Conn) error
 }
 
 // Copy returns independent input values. Tracer and callback implementations
 // remain responsible for their own concurrent use.
-func (o ConnOptions) Copy() ConnOptions {
+func (o ConnectOptions2) Copy() ConnectOptions2 {
+	o.ConnectOptions2 = o.ConnectOptions2.Copy()
 	if o.StatementCacheCapacity != nil {
 		v := *o.StatementCacheCapacity
 		o.StatementCacheCapacity = &v
@@ -37,19 +44,6 @@ func (o ConnOptions) Copy() ConnOptions {
 		v := *o.DefaultQueryExecMode
 		o.DefaultQueryExecMode = &v
 	}
-	return o
-}
-
-// ConnectOptions2 combines the physical connection capabilities and pgx options.
-// Go execution options take precedence over pgx connection-string extensions.
-type ConnectOptions2 struct {
-	pgconn.ConnectOptions2
-	ConnOptions
-}
-
-func (o ConnectOptions2) Copy() ConnectOptions2 {
-	o.ConnectOptions2 = o.ConnectOptions2.Copy()
-	o.ConnOptions = o.ConnOptions.Copy()
 	return o
 }
 
@@ -166,8 +160,8 @@ func Connect2(ctx context.Context, connString string, opts ConnectOptions2) (c *
 	if descriptionCapacity > 0 {
 		c.descriptionCache = stmtcache.NewLRUCache(descriptionCapacity)
 	}
-	if opts.ConnOptions.AfterConnect != nil {
-		if err = opts.ConnOptions.AfterConnect(ctx, c); err != nil {
+	if opts.AfterConnect != nil {
+		if err = opts.AfterConnect(ctx, c); err != nil {
 			return nil, err
 		}
 	}

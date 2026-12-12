@@ -31,15 +31,17 @@ func TestConnect2ConfigSnapshot(t *testing.T) {
 		*config.Connect2Options.StatementCacheCapacity = 99
 		config.Connect2String = "invalid"
 	}}
-	opts := pgx.ConnectOptions2{ConnOptions: pgx.ConnOptions{
-		StatementCacheCapacity: &capacity, DescriptionCacheCapacity: &description,
-		DefaultQueryExecMode: &mode, Tracer: multitracer.New(tracer),
+	opts := pgx.ConnectOptions2{
+		StatementCacheCapacity:   &capacity,
+		DescriptionCacheCapacity: &description,
+		DefaultQueryExecMode:     &mode,
+		Tracer:                   multitracer.New(tracer),
 		AfterConnect: func(_ context.Context, c *pgx.Conn) error {
 			require.Equal(t, input, c.Config().ConnString())
 			require.Equal(t, 0, c.Config().StatementCacheCapacity)
 			return nil
 		},
-	}}
+	}
 	t.Setenv("PGAPPNAME", "snapshot-first")
 	c, err := pgx.Connect2(ctx, input, opts)
 	require.NoError(t, err)
@@ -85,10 +87,10 @@ func TestConnect2ConfigSnapshot(t *testing.T) {
 	legacy, err := pgx.ParseConfig(input)
 	require.NoError(t, err)
 	legacy.Connect2String = "invalid"
-	legacy.Connect2Options = &pgx.ConnectOptions2{ConnOptions: pgx.ConnOptions{AfterConnect: func(context.Context, *pgx.Conn) error {
+	legacy.Connect2Options = &pgx.ConnectOptions2{AfterConnect: func(context.Context, *pgx.Conn) error {
 		t.Fatal("legacy connection used Connect2 options")
 		return nil
-	}}}
+	}}
 	old, err := pgx.ConnectConfig(ctx, legacy)
 	require.NoError(t, err)
 	defer old.Close(ctx)
@@ -105,8 +107,8 @@ func TestNew2ConfigSnapshot(t *testing.T) {
 		MaxConns: maxConns, MaxConnLifetime: &lifetime, MaxConnIdleTime: &idle,
 		HealthCheckPeriod: health, ConnectTimeout: &timeout,
 		Connection: pgx.ConnectOptions2{
-			ConnectOptions2: pgconn.ConnectOptions2{ConnStringAllowedKeys: keys},
-			ConnOptions:     pgx.ConnOptions{StatementCacheCapacity: &capacity},
+			ConnectOptions2:        pgconn.ConnectOptions2{ConnStringAllowedKeys: keys},
+			StatementCacheCapacity: &capacity,
 		},
 	}
 	pool, err := pgxpool.New2(ctx, "host=example.invalid", opts)
@@ -174,7 +176,7 @@ func TestConnect2TraceSnapshotAndLogging(t *testing.T) {
 			require.Equal(t, "traced", ctx.Value(connect2TraceKey{}))
 			return nil, sentinel
 		}},
-		ConnOptions: pgx.ConnOptions{Tracer: multitracer.New(logger, tracer)},
+		Tracer: multitracer.New(logger, tracer),
 	})
 	require.ErrorIs(t, err, sentinel)
 	require.Equal(t, input, tracer.config.ConnString())

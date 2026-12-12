@@ -84,9 +84,10 @@ notifications; pgconn does not buffer them without a handler.
 
 The recognized pgx string extensions are `statement_cache_capacity`,
 `description_cache_capacity`, and `default_query_exec_mode`. They are validated
-before dialing and never sent to the server. Explicit `ConnOptions` values
-override them. Defaults remain 512/512 and `cache_statement`; zero capacities
-disable the corresponding caches.
+before dialing and never sent to the server. Set `StatementCacheCapacity`,
+`DescriptionCacheCapacity`, and `DefaultQueryExecMode` directly on
+`pgx.ConnectOptions2` to override them. Defaults remain 512/512 and
+`cache_statement`. Zero capacities disable the corresponding caches.
 
 ### Refresh and ownership
 
@@ -146,6 +147,10 @@ provider choose roots for the selected address. Unix sockets skip TLS, so a
 socket fallback can still succeed when a TCP dial fails and no roots are set.
 
 ### Hooks and pool admission
+
+On a `pgx.ConnectOptions2` value named `opts`, use `opts.AfterConnect` for the
+hook that receives a `*pgx.Conn`. Use `opts.ConnectOptions2.AfterConnect` for
+the earlier hook that receives a `*pgconn.PgConn`. You can set both.
 
 Hook order is network/TLS setup, authentication/startup, target selection,
 application validation, low-level `AfterConnect`, pgx cache setup,
