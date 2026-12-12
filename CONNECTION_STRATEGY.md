@@ -115,8 +115,9 @@ host; wrapping/joining `pgconn.ErrAbortConnect` stops selection. Initialization
 errors stop the operation. Rejected/admission-failed connections are closed.
 Callbacks receive contexts and must cooperate with cancellation.
 
-The new pool's outer connection timeout defaults to two minutes; explicit zero
-disables it. It is separate from libpq's per-address timeout. Pool sizes and
+The new pool's outer connection timeout spans creation through the pool's
+`AfterConnect` hook. It defaults to two minutes. Explicit zero disables it.
+It is separate from libpq's per-address timeout. Pool sizes and
 lifecycle settings are supplied in `Options`, not `pool_*` string extensions.
 
 Use the existing `GetPoolConnector` or `OpenDBFromPool` with a `New2` pool.

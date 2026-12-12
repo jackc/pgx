@@ -263,10 +263,10 @@ func NewWithConfig(ctx context.Context, config *Config) (*Pool, error) {
 		}
 		return pgx.ConnectConfig(ctx, connConfig)
 	}
-	return newPool(ctx, config, factory, config.ConnConfig.Tracer)
+	return newPool(ctx, config, factory, 0)
 }
 
-func newPool(ctx context.Context, config *Config, factory func(context.Context) (*pgx.Conn, error), tracer pgx.QueryTracer) (*Pool, error) {
+func newPool(ctx context.Context, config *Config, factory func(context.Context) (*pgx.Conn, error), connectTimeout time.Duration) (*Pool, error) {
 	prepareConn := config.PrepareConn
 	if prepareConn == nil && config.BeforeAcquire != nil {
 		prepareConn = func(ctx context.Context, conn *pgx.Conn) (bool, error) {
@@ -293,11 +293,11 @@ func newPool(ctx context.Context, config *Config, factory func(context.Context) 
 		closeChan:             make(chan struct{}),
 	}
 
-	if t, ok := tracer.(AcquireTracer); ok {
+	if t, ok := config.ConnConfig.Tracer.(AcquireTracer); ok {
 		p.acquireTracer = t
 	}
 
-	if t, ok := tracer.(ReleaseTracer); ok {
+	if t, ok := config.ConnConfig.Tracer.(ReleaseTracer); ok {
 		p.releaseTracer = t
 	}
 
@@ -314,6 +314,11 @@ func newPool(ctx context.Context, config *Config, factory func(context.Context) 
 		&puddle.Config[*connResource]{
 			Constructor: func(ctx context.Context) (*connResource, error) {
 				p.newConnsCount.Add(1)
+				if connectTimeout > 0 {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, connectTimeout)
+					defer cancel()
+				}
 				conn, err := p.connect(ctx)
 				if err != nil {
 					return nil, err
@@ -321,10 +326,13 @@ func newPool(ctx context.Context, config *Config, factory func(context.Context) 
 
 				if p.afterConnect != nil {
 					err = p.afterConnect(ctx, conn)
-					if err != nil {
-						conn.Close(ctx)
-						return nil, err
-					}
+				}
+				if err == nil && connectTimeout > 0 {
+					err = ctx.Err()
+				}
+				if err != nil {
+					conn.Close(ctx)
+					return nil, err
 				}
 
 				jitterSecs := rand.Float64() * config.MaxConnLifetimeJitter.Seconds()

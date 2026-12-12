@@ -24,9 +24,9 @@ type Options struct {
 	// HealthCheckPeriod defaults to one minute when zero.
 	HealthCheckPeriod time.Duration
 	PingTimeout       time.Duration
-	// ConnectTimeout is an outer limit on creation of a physical connection,
-	// independent of libpq's per-address connect_timeout. Nil defaults to two
-	// minutes; explicit zero disables the outer limit.
+	// ConnectTimeout limits physical connection creation through the pool's
+	// AfterConnect callback, independently of libpq's per-address connect_timeout.
+	// Nil defaults to two minutes. Explicit zero disables the outer limit.
 	ConnectTimeout *time.Duration
 	AfterConnect   func(context.Context, *pgx.Conn) error
 	PrepareConn    func(context.Context, *pgx.Conn) (bool, error)
@@ -99,12 +99,7 @@ func New2(ctx context.Context, connString string, opts Options) (*Pool, error) {
 		return nil, errors.New("invalid pool duration")
 	}
 	factory := func(ctx context.Context) (*pgx.Conn, error) {
-		if timeout > 0 {
-			var cancel context.CancelFunc
-			ctx, cancel = context.WithTimeout(ctx, timeout)
-			defer cancel()
-		}
 		return pgx.Connect2(ctx, connString, connection)
 	}
-	return newPool(ctx, config, factory, connection.Tracer)
+	return newPool(ctx, config, factory, timeout)
 }
