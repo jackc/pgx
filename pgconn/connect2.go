@@ -21,7 +21,10 @@ import (
 // ConnectionInfo is a snapshot of a connection candidate or selected destination.
 // It contains no connection-string credentials and is not a configuration for reconnecting.
 type ConnectionInfo struct {
-	Host             string
+	// Host is the logical host before address resolution.
+	Host string
+	// Port is the configured host port until an address is selected, then
+	// includes any port override returned by LookupFunc for that address.
 	Port             uint16
 	Network, Address string
 	User, Database   string
@@ -185,7 +188,7 @@ func (s *connectSettings) connect(ctx context.Context) (*PgConn, error) {
 			if err := ctx.Err(); err != nil {
 				return nil, errors.Join(append(failures, err)...)
 			}
-			info := ConnectionInfo{Host: h.name, Port: h.port, User: v["user"], Database: v["database"]}
+			hostInfo := ConnectionInfo{Host: h.name, Port: h.port, User: v["user"], Database: v["database"]}
 			addresses := []string{h.address}
 			network := "tcp"
 			if h.address == "" {
@@ -199,13 +202,13 @@ func (s *connectSettings) connect(ctx context.Context) (*PgConn, error) {
 					var err error
 					addresses, err = lookup(ctx, h.name)
 					if err != nil {
-						failures = append(failures, &ConnectionError{Info: info, Phase: "resolve", Err: err})
+						failures = append(failures, &ConnectionError{Info: hostInfo, Phase: "resolve", Err: err})
 						continue
 					}
 				}
 			}
 			if len(addresses) == 0 {
-				failures = append(failures, &ConnectionError{Info: info, Phase: "resolve", Err: errors.New("resolver returned no addresses")})
+				failures = append(failures, &ConnectionError{Info: hostInfo, Phase: "resolve", Err: errors.New("resolver returned no addresses")})
 				continue
 			}
 			if v["load_balance_hosts"] == "random" {
@@ -215,20 +218,25 @@ func (s *connectSettings) connect(ctx context.Context) (*PgConn, error) {
 			password := h.password
 			if opts.PasswordProvider != nil && !h.passwordProvided {
 				var err error
-				password, err = opts.PasswordProvider(ctx, info)
+				password, err = opts.PasswordProvider(ctx, hostInfo)
 				if err != nil {
-					return nil, &ConnectionError{Info: info, Phase: "credentials", Err: err}
+					return nil, &ConnectionError{Info: hostInfo, Phase: "credentials", Err: err}
 				}
 				h.password = password
 				h.passwordProvided = true
 			}
 			for _, address := range addresses {
-				if network == "tcp" {
-					if _, _, e := net.SplitHostPort(address); e != nil {
-						address = net.JoinHostPort(address, strconv.Itoa(int(h.port)))
-					}
-				}
+				info := hostInfo
 				info.Network, info.Address = network, address
+				if network == "tcp" {
+					ip, port, err := splitLookupAddress(address, h.port)
+					if err != nil {
+						failures = append(failures, &ConnectionError{Info: info, Phase: "resolve", Err: err})
+						continue
+					}
+					info.Port = port
+					info.Address = net.JoinHostPort(ip, strconv.Itoa(int(port)))
+				}
 				attemptCtx := ctx
 				cancel := func() {}
 				if s.timeout > 0 {
@@ -248,7 +256,7 @@ func (s *connectSettings) connect(ctx context.Context) (*PgConn, error) {
 				}
 				for ti, encrypted := range transports {
 					r := s.runtime(*h, password, dial)
-					c := &connectOneConfig{network: network, address: address, originalHostname: h.name, allowPlaintext: v["sslmode"] == "prefer"}
+					c := &connectOneConfig{info: info, allowPlaintext: v["sslmode"] == "prefer"}
 
 					if encrypted {
 						c.tlsConfigFunc = func(ctx context.Context) (*tls.Config, error) {

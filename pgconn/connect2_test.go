@@ -71,6 +71,93 @@ func connect2Context(t *testing.T) context.Context {
 	return ctx
 }
 
+func TestConnectionInfoLegacyFallbackPort(t *testing.T) {
+	connect2TestEnv(t)
+	for _, host := range []string{"192.0.2.2", "/tmp/pgx-test"} {
+		t.Run(host, func(t *testing.T) {
+			config, err := ParseConfig("host=192.0.2.1," + host + " port=5432,6543 user=test sslmode=disable")
+			require.NoError(t, err)
+			network, address := NetworkAddress(host, 6543)
+			s := connect2Fixture(t,
+				pgmock.ConnectionScript{Address: "192.0.2.1:5432"},
+				pgmock.ConnectionScript{Network: network, Address: address, Run: connect2OK()},
+			)
+			config.DialFunc = s.Dial
+			ctx := connect2Context(t)
+			c, err := ConnectConfig(ctx, config)
+			require.NoError(t, err)
+			defer c.Close(ctx)
+			info := c.ConnectionInfo()
+			require.Equal(t, host, info.Host)
+			require.Equal(t, address, info.Address)
+			require.Equal(t, uint16(6543), info.Port)
+			require.Equal(t, uint16(5432), config.Port)
+		})
+	}
+}
+
+func TestConnectionInfoLookupPort(t *testing.T) {
+	connect2TestEnv(t)
+	ctx := connect2Context(t)
+	const input = "host=db.example port=5432 user=test dbname=test sslmode=disable"
+	lookup := func(context.Context, string) ([]string, error) {
+		return []string{"[2001:db8::1]:6543", "192.0.2.2"}, nil
+	}
+	var passwordInfo, networkInfo, validationInfo ConnectionInfo
+	s := connect2Fixture(t, pgmock.ConnectionScript{Address: "[2001:db8::1]:6543", Run: connect2OK()})
+	opts := ConnectOptions2{
+		DialFunc:   s.Dial,
+		LookupFunc: lookup,
+		PasswordProvider: func(_ context.Context, info ConnectionInfo) (string, error) {
+			passwordInfo = info
+			return "", nil
+		},
+		AfterNetConnect: func(_ context.Context, info ConnectionInfo, c net.Conn) (net.Conn, error) {
+			networkInfo = info
+			return c, nil
+		},
+		ValidateConnect: func(_ context.Context, _ *PgConn, info ConnectionInfo) error {
+			validationInfo = info
+			return nil
+		},
+	}
+	c, err := Connect2(ctx, input, opts)
+	require.NoError(t, err)
+	defer c.Close(ctx)
+	info := c.ConnectionInfo()
+	require.Equal(t, "db.example", info.Host)
+	require.Equal(t, "[2001:db8::1]:6543", info.Address)
+	require.Equal(t, uint16(6543), info.Port)
+	require.Equal(t, info, networkInfo)
+	require.Equal(t, info, validationInfo)
+	require.Equal(t, uint16(5432), passwordInfo.Port)
+	require.Empty(t, passwordInfo.Address)
+
+	// The same lookup override must also be reflected by the legacy path.
+	config, err := ParseConfig(input)
+	require.NoError(t, err)
+	config.LookupFunc = lookup
+	config.DialFunc = connect2Fixture(t, pgmock.ConnectionScript{Address: info.Address, Run: connect2OK()}).Dial
+	legacy, err := ConnectConfig(ctx, config)
+	require.NoError(t, err)
+	defer legacy.Close(ctx)
+	require.Equal(t, info, legacy.ConnectionInfo())
+
+	// A failed address's override must not leak into the next address.
+	opts.DialFunc = connect2Fixture(t, pgmock.ConnectionScript{}, pgmock.ConnectionScript{Address: "192.0.2.2:5432", Run: connect2OK()}).Dial
+	next, err := Connect2(ctx, input, opts)
+	require.NoError(t, err)
+	defer next.Close(ctx)
+	require.Equal(t, uint16(5432), next.ConnectionInfo().Port)
+	require.Equal(t, next.ConnectionInfo(), networkInfo)
+
+	opts.DialFunc = connect2Fixture(t, pgmock.ConnectionScript{}, pgmock.ConnectionScript{}).Dial
+	_, err = Connect2(ctx, input, opts)
+	var ce *ConnectionError
+	require.ErrorAs(t, err, &ce)
+	require.Equal(t, info, ce.Info)
+}
+
 func TestConnect2LazyHostsAndHostaddr(t *testing.T) {
 	connect2TestEnv(t)
 	s := connect2Fixture(t, pgmock.ConnectionScript{Address: "192.0.2.1:5432", Run: connect2OK()})
