@@ -99,6 +99,11 @@ position and overrides both the string and password file. For password-file
 matching, the default Unix socket directory uses `localhost`. Other socket
 directories and abstract socket names match their literal host names.
 
+Password-file matching and `PasswordProvider` use the logical host's configured
+port. Each address returned by `LookupFunc` may override that port independently.
+For an address attempt, `ConnectionInfo.Host` keeps the logical name while
+`Port` and `Address` describe the destination passed to `DialFunc`.
+
 Adapters copy slices and pointer-valued settings at construction. A provider is
 a captured function, not frozen provider output: its closure and supplied services
 must support concurrent use. TLS providers return exclusively owned material;

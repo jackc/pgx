@@ -222,13 +222,11 @@ type FallbackConfig struct {
 
 // connectOneConfig is the configuration for a single attempt to connect to a single host.
 type connectOneConfig struct {
-	tlsConfigFunc    func(context.Context) (*tls.Config, error)
-	allowPlaintext   bool
-	usedPlaintext    bool
-	network          string
-	address          string
-	originalHostname string      // original hostname before resolving
-	tlsConfig        *tls.Config // nil disables TLS
+	info           ConnectionInfo
+	tlsConfigFunc  func(context.Context) (*tls.Config, error)
+	allowPlaintext bool
+	usedPlaintext  bool
+	tlsConfig      *tls.Config // nil disables TLS
 }
 
 // isAbsolutePath checks if the provided value is an absolute path either

@@ -188,6 +188,19 @@ func ConnectConfig(ctx context.Context, config *Config) (*PgConn, error) {
 	return pgConn, nil
 }
 
+// splitLookupAddress applies a LookupFunc port override to this address only.
+func splitLookupAddress(addr string, defaultPort uint16) (string, uint16, error) {
+	host, portText, err := net.SplitHostPort(addr)
+	if err != nil {
+		return addr, defaultPort, nil
+	}
+	port, err := strconv.ParseUint(portText, 10, 16)
+	if err != nil {
+		return "", 0, fmt.Errorf("error parsing port (%s) from lookup: %w", portText, err)
+	}
+	return host, uint16(port), nil
+}
+
 // buildConnectOneConfigs resolves hostnames and builds a list of connectOneConfigs to try connecting to. It returns a
 // slice of successfully resolved connectOneConfigs and a slice of errors. It is possible for both slices to contain
 // values if some hosts were successfully resolved and others were not.
@@ -207,16 +220,19 @@ func buildConnectOneConfigs(ctx context.Context, config *Config) ([]*connectOneC
 	var allErrors []error
 
 	for _, fb := range fallbackConfigs {
+		addConfig := func(host string, port uint16) {
+			network, address := NetworkAddress(host, port)
+			configs = append(configs, &connectOneConfig{
+				info: ConnectionInfo{
+					Host: fb.Host, Port: port, Network: network, Address: address,
+					User: config.User, Database: config.Database,
+				},
+				tlsConfig: fb.TLSConfig,
+			})
+		}
 		// skip resolve for unix sockets
 		if isAbsolutePath(fb.Host) {
-			network, address := NetworkAddress(fb.Host, fb.Port)
-			configs = append(configs, &connectOneConfig{
-				network:          network,
-				address:          address,
-				originalHostname: fb.Host,
-				tlsConfig:        fb.TLSConfig,
-			})
-
+			addConfig(fb.Host, fb.Port)
 			continue
 		}
 
@@ -227,28 +243,11 @@ func buildConnectOneConfigs(ctx context.Context, config *Config) ([]*connectOneC
 		}
 
 		for _, ip := range ips {
-			splitIP, splitPort, err := net.SplitHostPort(ip)
-			if err == nil {
-				port, err := strconv.ParseUint(splitPort, 10, 16)
-				if err != nil {
-					return nil, []error{fmt.Errorf("error parsing port (%s) from lookup: %w", splitPort, err)}
-				}
-				network, address := NetworkAddress(splitIP, uint16(port))
-				configs = append(configs, &connectOneConfig{
-					network:          network,
-					address:          address,
-					originalHostname: fb.Host,
-					tlsConfig:        fb.TLSConfig,
-				})
-			} else {
-				network, address := NetworkAddress(ip, fb.Port)
-				configs = append(configs, &connectOneConfig{
-					network:          network,
-					address:          address,
-					originalHostname: fb.Host,
-					tlsConfig:        fb.TLSConfig,
-				})
+			host, port, err := splitLookupAddress(ip, fb.Port)
+			if err != nil {
+				return nil, []error{err}
 			}
+			addConfig(host, port)
 		}
 	}
 
@@ -267,7 +266,7 @@ func connectPreferred(ctx context.Context, config *Config, connectOneConfigs []*
 		// ConnectTimeout restricts the whole connection process.
 		if config.ConnectTimeout != 0 {
 			// create new context first time or when previous host was different
-			if i == 0 || (connectOneConfigs[i].address != connectOneConfigs[i-1].address) {
+			if i == 0 || c.info.Address != connectOneConfigs[i-1].info.Address {
 				var cancel context.CancelFunc
 				ctx, cancel = context.WithTimeout(octx, config.ConnectTimeout)
 				defer cancel()
@@ -339,7 +338,8 @@ func connectAttempt(ctx context.Context, config *connectionRuntime, connectConfi
 	pgConn := new(PgConn)
 	pgConn.config = legacy
 	pgConn.runtime = config
-	pgConn.connectionInfo = ConnectionInfo{Host: connectConfig.originalHostname, Port: config.Port, Network: connectConfig.network, Address: connectConfig.address, User: config.User, Database: config.Database}
+	info := connectConfig.info
+	pgConn.connectionInfo = info
 	phase := "dial"
 	pgConn.cleanupDone = make(chan struct{})
 	pgConn.customData = make(map[string]any)
@@ -368,7 +368,7 @@ func connectAttempt(ctx context.Context, config *connectionRuntime, connectConfi
 			return &ConnectionError{Info: pgConn.ConnectionInfo(), Phase: phase, Err: err}
 		}
 		err = normalizeTimeoutError(ctx, err)
-		e := &perDialConnectError{address: connectConfig.address, originalHostname: connectConfig.originalHostname, err: fmt.Errorf("%s: %w", msg, err)}
+		e := &perDialConnectError{address: info.Address, originalHostname: info.Host, err: fmt.Errorf("%s: %w", msg, err)}
 		return e
 	}
 
@@ -384,7 +384,7 @@ func connectAttempt(ctx context.Context, config *connectionRuntime, connectConfi
 	if legacy == nil && ctx.Err() != nil {
 		return nil, newPerDialConnectError("dial error", ctx.Err())
 	}
-	pgConn.conn, err = config.DialFunc(ctx, connectConfig.network, connectConfig.address)
+	pgConn.conn, err = config.DialFunc(ctx, info.Network, info.Address)
 	if err != nil {
 		if pgConn.conn != nil {
 			pgConn.conn.Close()
