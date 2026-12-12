@@ -419,6 +419,42 @@ func TestConnect2PasswordFileSocketNames(t *testing.T) {
 	require.Equal(t, "ip", s.hosts[0].password)
 }
 
+func TestConnect2TransportSettings(t *testing.T) {
+	connect2TestEnv(t)
+	t.Setenv("PGGSSENCMODE", "disable")
+	t.Setenv("PGSSLCOMPRESSION", "0")
+	t.Setenv("PGSSLCERTMODE", "allow")
+	ctx := connect2Context(t)
+	s := connect2Fixture(t, pgmock.ConnectionScript{Run: connect2OK()})
+	c, err := Connect2(ctx, "host=192.0.2.1 user=test sslmode=disable", ConnectOptions2{DialFunc: s.Dial})
+	require.NoError(t, err)
+	c.Close(ctx)
+
+	for _, input := range []string{"sslcertmode=invalid", "gssencmode=require", "gssencmode=prefer", "sslcompression=1"} {
+		_, err := resolveConnectSettings(input, ConnectOptions2{})
+		require.Error(t, err, input)
+	}
+	t.Setenv("PGGSSENCMODE", "require")
+	_, err = resolveConnectSettings("user=test", ConnectOptions2{})
+	require.ErrorContains(t, err, "gssencmode")
+	_, err = resolveConnectSettings("gssencmode=disable sslcompression=0", ConnectOptions2{})
+	require.NoError(t, err)
+}
+
+func TestConnect2RequireClientCertificateWithoutTLS(t *testing.T) {
+	connect2TestEnv(t)
+	s := connect2Fixture(t, pgmock.ConnectionScript{Run: connect2OK()})
+	_, err := Connect2(connect2Context(t), "host=192.0.2.1,192.0.2.2 user=test sslmode=allow sslcertmode=require", ConnectOptions2{
+		DialFunc: s.Dial,
+		ValidateConnect: func(context.Context, *PgConn, ConnectionInfo) error {
+			t.Fatal("accepted a connection without the required client certificate")
+			return nil
+		},
+	})
+	require.ErrorContains(t, err, "server did not request an SSL certificate")
+	require.Len(t, s.Calls, 1)
+}
+
 func TestConnect2InputValidationBeforeIO(t *testing.T) {
 	connect2TestEnv(t)
 	for _, input := range []string{"service=missing search_path=secret", "host=a hostaddr=192.0.2.1,192.0.2.2", "hostaddr=not-an-ip", "sslmode=invalid", "sslnegotiation=invalid", "sslnegotiation=direct sslmode=prefer", "sslrootcert=system sslmode=require", "keepalives=1", "statement_cache_capacity=-1"} {

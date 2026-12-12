@@ -260,11 +260,7 @@ func (s *connectSettings) connect(ctx context.Context) (*PgConn, error) {
 
 					if encrypted {
 						c.tlsConfigFunc = func(ctx context.Context) (*tls.Config, error) {
-							config, err := s.tlsConfig(ctx, info)
-							if err == nil {
-								c.tlsConfig = config
-							}
-							return config, err
+							return s.tlsConfig(ctx, info)
 						}
 					}
 
@@ -370,6 +366,7 @@ func (s *connectSettings) runtime(h logicalHost, password string, dial DialFunc)
 		KerberosSrvName:            v["krbsrvname"],
 		KerberosSpn:                v["krbspn"],
 		SSLNegotiation:             v["sslnegotiation"],
+		SSLCertMode:                v["sslcertmode"],
 		MinProtocolVersion:         v["min_protocol_version"],
 		MaxProtocolVersion:         v["max_protocol_version"],
 		ChannelBinding:             v["channel_binding"],

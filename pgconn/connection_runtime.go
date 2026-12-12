@@ -19,6 +19,7 @@ type connectionRuntime struct {
 	MaxProtocolMessageBodyLen                                                           int
 	RuntimeParams                                                                       map[string]string
 	KerberosSrvName, KerberosSpn                                                        string
+	SSLCertMode                                                                         string
 	SSLNegotiation, MinProtocolVersion, MaxProtocolVersion, ChannelBinding, RequireAuth string
 	OnNotice                                                                            NoticeHandler
 	OnNotification                                                                      NotificationHandler
@@ -34,6 +35,7 @@ func legacyRuntime(c *Config) *connectionRuntime {
 		DialFunc: c.DialFunc, BuildFrontend: c.BuildFrontend, BuildContextWatcherHandler: c.BuildContextWatcherHandler,
 		MaxProtocolMessageBodyLen: c.MaxProtocolMessageBodyLen, RuntimeParams: c.RuntimeParams,
 		KerberosSrvName: c.KerberosSrvName, KerberosSpn: c.KerberosSpn,
+		SSLCertMode:    c.SSLCertMode,
 		SSLNegotiation: c.SSLNegotiation, MinProtocolVersion: c.MinProtocolVersion, MaxProtocolVersion: c.MaxProtocolVersion,
 		ChannelBinding: c.ChannelBinding, RequireAuth: c.RequireAuth, OnNotice: c.OnNotice,
 		OnNotification: c.OnNotification, OnPgError: c.OnPgError, OAuthTokenProvider: c.OAuthTokenProvider,

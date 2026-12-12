@@ -234,6 +234,73 @@ func TestConnectSSLCertMode(t *testing.T) {
 	}
 }
 
+func TestConnect2SSLCertMode(t *testing.T) {
+	cert, err := tls.X509KeyPair([]byte(rsaCertPEM), []byte(rsaKeyPEM))
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		mode        string
+		requestCert bool
+		haveCert    bool
+		wantCert    bool
+		wantErr     string
+	}{
+		{"allow", true, true, true, ""},
+		{"disable", true, true, false, ""},
+		{"disable", true, false, false, ""},
+		{"require", true, true, true, ""},
+		{"require", false, true, false, "server did not request an SSL certificate"},
+		{"require", true, false, false, "server accepted connection without a valid SSL certificate"},
+	} {
+		t.Run(fmt.Sprintf("%s/request=%v/cert=%v", tc.mode, tc.requestCert, tc.haveCert), func(t *testing.T) {
+			server := &tls.Config{Certificates: []tls.Certificate{cert}}
+			if tc.requestCert {
+				server.ClientAuth = tls.RequestClientCert
+			}
+			fixture := &pgconn.Config{}
+			results := sslCertModeTestServer(t, fixture, server)
+			input := "host=127.0.0.1 user=test sslmode=prefer sslcertmode=" + tc.mode
+			if tc.mode == "disable" {
+				input += " sslcert=/missing sslkey=/missing"
+			}
+			var material pgconn.TLSMaterial
+			if tc.haveCert {
+				material.Certificates = []tls.Certificate{cert}
+			} else if tc.mode != "disable" {
+				material.Certificates = []tls.Certificate{}
+			}
+			attempts := 0
+			opts := pgconn.ConnectOptions2{
+				DialFunc: func(ctx context.Context, network, address string) (net.Conn, error) {
+					attempts++
+					return fixture.DialFunc(ctx, network, address)
+				},
+				TLSProvider: func(context.Context, pgconn.ConnectionInfo) (pgconn.TLSMaterial, error) {
+					return material, nil
+				},
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			conn, err := pgconn.Connect2(ctx, input, opts)
+			require.Equal(t, 1, attempts)
+			checkExchange := func() {
+				t.Helper()
+				result := <-results
+				require.NoError(t, result.err)
+				require.Equal(t, tc.wantCert, result.certificates > 0)
+			}
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				defer conn.Close(ctx)
+				checkExchange()
+				require.NoError(t, conn.CancelRequest(ctx))
+			} else {
+				require.ErrorContains(t, err, tc.wantErr)
+			}
+			checkExchange()
+		})
+	}
+}
+
 func TestConnectSSLCertModeCallback(t *testing.T) {
 	t.Parallel()
 	cert, err := tls.X509KeyPair([]byte(rsaCertPEM), []byte(rsaKeyPEM))
