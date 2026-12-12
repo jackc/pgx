@@ -1,6 +1,7 @@
 package pgconn
 
 import (
+	"crypto/tls"
 	"errors"
 	"fmt"
 	mathrand "math/rand/v2"
@@ -26,6 +27,8 @@ type connectSettings struct {
 	values        map[string]string
 	hosts         []logicalHost
 	timeout       time.Duration
+	tlsMinVersion uint16
+	tlsMaxVersion uint16
 	options       ConnectOptions2
 	clientOptions map[string]string
 	random        *mathrand.Rand // optional deterministic source for protocol fixtures
@@ -91,6 +94,11 @@ func resolveConnectSettings(connString string, opts ConnectOptions2) (*connectSe
 		return nil, err
 	}
 	defaults, env := defaultSettings(), parseEnvSettings()
+	// The legacy parser ignores empty environment values. An explicit empty
+	// sslmode must fail validation even when it comes from the environment.
+	if mode, ok := os.LookupEnv("PGSSLMODE"); ok {
+		env["sslmode"] = mode
+	}
 	for k, v := range map[string]string{"PGHOSTADDR": "hostaddr", "PGLOADBALANCEHOSTS": "load_balance_hosts", "PGCLIENTENCODING": "client_encoding", "PGSSLMINPROTOCOLVERSION": "ssl_min_protocol_version", "PGSSLMAXPROTOCOLVERSION": "ssl_max_protocol_version"} {
 		if s := os.Getenv(k); s != "" {
 			env[v] = s
@@ -136,7 +144,7 @@ func resolveConnectSettings(connString string, opts ConnectOptions2) (*connectSe
 		v["application_name"] = v["fallback_application_name"]
 	}
 	for k, d := range map[string]string{"sslmode": "prefer", "sslnegotiation": "postgres", "sslsni": "1", "channel_binding": "prefer", "load_balance_hosts": "disable", "target_session_attrs": "any", "min_protocol_version": "3.0"} {
-		if v[k] == "" {
+		if _, present := v[k]; !present {
 			v[k] = d
 		}
 	}
@@ -183,6 +191,18 @@ func resolveConnectSettings(connString string, opts ConnectOptions2) (*connectSe
 		return nil, errors.New("negative MaxProtocolMessageBodyLen")
 	}
 	s := &connectSettings{values: v, options: opts, clientOptions: make(map[string]string)}
+	var ok bool
+	s.tlsMinVersion, ok = parseTLSVersion(v["ssl_min_protocol_version"], tls.VersionTLS12)
+	if !ok {
+		return nil, errors.New("invalid ssl_min_protocol_version")
+	}
+	s.tlsMaxVersion, ok = parseTLSVersion(v["ssl_max_protocol_version"], 0)
+	if !ok {
+		return nil, errors.New("invalid ssl_max_protocol_version")
+	}
+	if s.tlsMaxVersion != 0 && s.tlsMinVersion > s.tlsMaxVersion {
+		return nil, errors.New("TLS minimum exceeds maximum")
+	}
 	if t := v["connect_timeout"]; t != "" {
 		n, e := strconv.ParseInt(strings.TrimSpace(t), 10, 32)
 		if e != nil {
@@ -265,4 +285,21 @@ func resolveConnectSettings(connString string, opts ConnectOptions2) (*connectSe
 		}
 	}
 	return s, nil
+}
+
+func parseTLSVersion(value string, defaultVersion uint16) (uint16, bool) {
+	switch strings.ToUpper(value) {
+	case "":
+		return defaultVersion, true
+	case "TLSV1":
+		return tls.VersionTLS10, true
+	case "TLSV1.1":
+		return tls.VersionTLS11, true
+	case "TLSV1.2":
+		return tls.VersionTLS12, true
+	case "TLSV1.3":
+		return tls.VersionTLS13, true
+	default:
+		return 0, false
+	}
 }
