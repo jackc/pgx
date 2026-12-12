@@ -73,10 +73,11 @@ type Conn struct {
 	statementCache          stmtcache.Cache
 	descriptionCache        stmtcache.Cache
 
-	queryTracer    QueryTracer
-	batchTracer    BatchTracer
-	copyFromTracer CopyFromTracer
-	prepareTracer  PrepareTracer
+	queryTracer         QueryTracer
+	renderedQueryTracer RenderedQueryTracer
+	batchTracer         BatchTracer
+	copyFromTracer      CopyFromTracer
+	prepareTracer       PrepareTracer
 
 	notifications []*pgconn.Notification
 
@@ -269,6 +270,9 @@ func connect(ctx context.Context, config *ConnConfig) (c *Conn, err error) {
 	}
 	if t, ok := c.queryTracer.(PrepareTracer); ok {
 		c.prepareTracer = t
+	}
+	if t, ok := c.queryTracer.(RenderedQueryTracer); ok {
+		c.renderedQueryTracer = t
 	}
 
 	// Only install pgx notification system if no other callback handler is present.
@@ -484,19 +488,27 @@ func (c *Conn) Exec(ctx context.Context, sql string, arguments ...any) (pgconn.C
 		if c.queryTracer != nil {
 			c.queryTracer.TraceQueryEnd(ctx, c, TraceQueryEndData{Err: err})
 		}
+		if c.renderedQueryTracer != nil {
+			c.renderedQueryTracer.TraceRenderedQueryEnd(ctx, c, TraceRenderedQueryEndData{Err: err})
+		}
 		return pgconn.CommandTag{}, err
 	}
 
-	commandTag, err := c.exec(ctx, sql, arguments...)
+	ectx, commandTag, err := c.exec(ctx, sql, arguments...)
+
+	ctx = ectx
 
 	if c.queryTracer != nil {
 		c.queryTracer.TraceQueryEnd(ctx, c, TraceQueryEndData{CommandTag: commandTag, Err: err})
+	}
+	if c.renderedQueryTracer != nil {
+		c.renderedQueryTracer.TraceRenderedQueryEnd(ctx, c, TraceRenderedQueryEndData{CommandTag: commandTag, Err: err})
 	}
 
 	return commandTag, err
 }
 
-func (c *Conn) exec(ctx context.Context, sql string, arguments ...any) (commandTag pgconn.CommandTag, err error) {
+func (c *Conn) exec(ctx context.Context, sql string, arguments ...any) (execCtx context.Context, commandTag pgconn.CommandTag, err error) {
 	mode := c.config.DefaultQueryExecMode
 	var queryRewriter QueryRewriter
 
@@ -517,13 +529,16 @@ optionLoop:
 	if queryRewriter != nil {
 		sql, arguments, err = queryRewriter.RewriteQuery(ctx, c, sql, arguments)
 		if err != nil {
-			return pgconn.CommandTag{}, fmt.Errorf("rewrite query failed: %w", err)
+			return ctx, pgconn.CommandTag{}, fmt.Errorf("rewrite query failed: %w", err)
 		}
 	}
 
 	// Always use simple protocol when there are no arguments.
 	if len(arguments) == 0 {
 		mode = QueryExecModeSimpleProtocol
+	}
+	if mode != QueryExecModeSimpleProtocol && c.renderedQueryTracer != nil {
+		ctx = c.renderedQueryTracer.TraceRenderedQueryStart(ctx, c, TraceRenderedQueryStartData{SQL: sql, Args: arguments})
 	}
 
 	defer func() {
@@ -545,13 +560,13 @@ optionLoop:
 	switch mode {
 	case QueryExecModeCacheStatement:
 		if c.statementCache == nil {
-			return pgconn.CommandTag{}, errDisabledStatementCache
+			return ctx, pgconn.CommandTag{}, errDisabledStatementCache
 		}
 		sd := c.statementCache.Get(sql)
 		if sd == nil {
 			sd, err = c.Prepare(ctx, stmtcache.StatementName(sql), sql)
 			if err != nil {
-				return pgconn.CommandTag{}, err
+				return ctx, pgconn.CommandTag{}, err
 			}
 			c.statementCache.Put(sd)
 		}
@@ -559,13 +574,13 @@ optionLoop:
 		return c.execPrepared(ctx, sd, arguments)
 	case QueryExecModeCacheDescribe:
 		if c.descriptionCache == nil {
-			return pgconn.CommandTag{}, errDisabledDescriptionCache
+			return ctx, pgconn.CommandTag{}, errDisabledDescriptionCache
 		}
 		sd := c.descriptionCache.Get(sql)
 		if sd == nil {
 			sd, err = c.Prepare(ctx, "", sql)
 			if err != nil {
-				return pgconn.CommandTag{}, err
+				return ctx, pgconn.CommandTag{}, err
 			}
 			c.descriptionCache.Put(sd)
 		}
@@ -574,7 +589,7 @@ optionLoop:
 	case QueryExecModeDescribeExec:
 		sd, err := c.Prepare(ctx, "", sql)
 		if err != nil {
-			return pgconn.CommandTag{}, err
+			return ctx, pgconn.CommandTag{}, err
 		}
 		return c.execPrepared(ctx, sd, arguments)
 	case QueryExecModeExec:
@@ -582,16 +597,19 @@ optionLoop:
 	case QueryExecModeSimpleProtocol:
 		return c.execSimpleProtocol(ctx, sql, arguments)
 	default:
-		return pgconn.CommandTag{}, fmt.Errorf("unknown QueryExecMode: %v", mode)
+		return ctx, pgconn.CommandTag{}, fmt.Errorf("unknown QueryExecMode: %v", mode)
 	}
 }
 
-func (c *Conn) execSimpleProtocol(ctx context.Context, sql string, arguments []any) (commandTag pgconn.CommandTag, err error) {
+func (c *Conn) execSimpleProtocol(ctx context.Context, sql string, arguments []any) (resCtx context.Context, commandTag pgconn.CommandTag, err error) {
 	if len(arguments) > 0 {
 		sql, err = c.sanitizeForSimpleQuery(sql, arguments...)
 		if err != nil {
-			return pgconn.CommandTag{}, err
+			return ctx, pgconn.CommandTag{}, err
 		}
+	}
+	if c.renderedQueryTracer != nil {
+		ctx = c.renderedQueryTracer.TraceRenderedQueryStart(ctx, c, TraceRenderedQueryStartData{SQL: sql, Args: arguments})
 	}
 
 	mrr := c.pgConn.Exec(ctx, sql)
@@ -599,40 +617,40 @@ func (c *Conn) execSimpleProtocol(ctx context.Context, sql string, arguments []a
 		commandTag, _ = mrr.ResultReader().Close()
 	}
 	err = mrr.Close()
-	return commandTag, err
+	return ctx, commandTag, err
 }
 
-func (c *Conn) execParams(ctx context.Context, sd *pgconn.StatementDescription, arguments []any) (pgconn.CommandTag, error) {
+func (c *Conn) execParams(ctx context.Context, sd *pgconn.StatementDescription, arguments []any) (context.Context, pgconn.CommandTag, error) {
 	err := c.eqb.Build(c.typeMap, sd, arguments)
 	if err != nil {
-		return pgconn.CommandTag{}, err
+		return ctx, pgconn.CommandTag{}, err
 	}
 
 	result := c.pgConn.ExecParams(ctx, sd.SQL, c.eqb.ParamValues, sd.ParamOIDs, c.eqb.ParamFormats, c.eqb.ResultFormats).Read()
 	c.eqb.reset() // Allow c.eqb internal memory to be GC'ed as soon as possible.
-	return result.CommandTag, result.Err
+	return ctx, result.CommandTag, result.Err
 }
 
-func (c *Conn) execPrepared(ctx context.Context, sd *pgconn.StatementDescription, arguments []any) (pgconn.CommandTag, error) {
+func (c *Conn) execPrepared(ctx context.Context, sd *pgconn.StatementDescription, arguments []any) (context.Context, pgconn.CommandTag, error) {
 	err := c.eqb.Build(c.typeMap, sd, arguments)
 	if err != nil {
-		return pgconn.CommandTag{}, err
+		return ctx, pgconn.CommandTag{}, err
 	}
 
 	result := c.pgConn.ExecStatement(ctx, sd, c.eqb.ParamValues, c.eqb.ParamFormats, c.eqb.ResultFormats).Read()
 	c.eqb.reset() // Allow c.eqb internal memory to be GC'ed as soon as possible.
-	return result.CommandTag, result.Err
+	return ctx, result.CommandTag, result.Err
 }
 
-func (c *Conn) execSQLParams(ctx context.Context, sql string, args []any) (pgconn.CommandTag, error) {
+func (c *Conn) execSQLParams(ctx context.Context, sql string, args []any) (context.Context, pgconn.CommandTag, error) {
 	err := c.eqb.Build(c.typeMap, nil, args)
 	if err != nil {
-		return pgconn.CommandTag{}, err
+		return ctx, pgconn.CommandTag{}, err
 	}
 
 	result := c.pgConn.ExecParams(ctx, sql, c.eqb.ParamValues, nil, c.eqb.ParamFormats, c.eqb.ResultFormats).Read()
 	c.eqb.reset() // Allow c.eqb internal memory to be GC'ed as soon as possible.
-	return result.CommandTag, result.Err
+	return ctx, result.CommandTag, result.Err
 }
 
 func (c *Conn) getRows(ctx context.Context, sql string, args []any) *baseRows {
@@ -766,6 +784,9 @@ func (c *Conn) Query(ctx context.Context, sql string, args ...any) (Rows, error)
 		if c.queryTracer != nil {
 			c.queryTracer.TraceQueryEnd(ctx, c, TraceQueryEndData{Err: err})
 		}
+		if c.renderedQueryTracer != nil {
+			c.renderedQueryTracer.TraceRenderedQueryEnd(ctx, c, TraceRenderedQueryEndData{Err: err})
+		}
 		return &baseRows{err: err, closed: true}, err
 	}
 
@@ -812,8 +833,13 @@ optionLoop:
 		mode = QueryExecModeSimpleProtocol
 	}
 
+	if mode != QueryExecModeSimpleProtocol && c.renderedQueryTracer != nil {
+		ctx = c.renderedQueryTracer.TraceRenderedQueryStart(ctx, c, TraceRenderedQueryStartData{SQL: sql, Args: args})
+	}
+
 	c.eqb.reset()
 	rows := c.getRows(ctx, sql, args)
+	rows.renderedQueryTracer = c.renderedQueryTracer
 
 	var err error
 	sd, explicitPreparedStatement := c.preparedStatements[sql]
@@ -869,6 +895,10 @@ optionLoop:
 		if err != nil {
 			rows.fatal(err)
 			return rows, err
+		}
+
+		if c.renderedQueryTracer != nil {
+			ctx = c.renderedQueryTracer.TraceRenderedQueryStart(ctx, c, TraceRenderedQueryStartData{SQL: sql, Args: args})
 		}
 
 		mrr := c.pgConn.Exec(ctx, sql)
