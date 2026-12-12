@@ -38,13 +38,15 @@ resolved_input_names(input_name, schema_name, type_name, use_raw) AS (
                 SELECT 1
                 FROM pg_catalog.pg_class
                 WHERE pg_catalog.pg_table_is_visible(pg_class.oid)
+                  AND pg_class.reltype <> 0
                   AND pg_class.relname = i.raw_name
             )
             OR EXISTS (
                 SELECT 1
                 FROM pg_catalog.pg_class
                 JOIN pg_catalog.pg_namespace n ON n.oid = pg_class.relnamespace
-                WHERE n.nspname || '.' || pg_class.relname = i.raw_name
+                WHERE pg_class.reltype <> 0
+                  AND n.nspname || '.' || pg_class.relname = i.raw_name
             )
             OR EXISTS (
                 SELECT 1
@@ -64,6 +66,7 @@ resolved_input_names(input_name, schema_name, type_name, use_raw) AS (
                 FROM pg_catalog.pg_class
                 WHERE i.exact_schema = ''
                   AND pg_catalog.pg_table_is_visible(pg_class.oid)
+                  AND pg_class.reltype <> 0
                   AND pg_class.relname = i.exact_type
             )
             OR EXISTS (
@@ -71,6 +74,7 @@ resolved_input_names(input_name, schema_name, type_name, use_raw) AS (
                 FROM pg_catalog.pg_class
                 JOIN pg_catalog.pg_namespace n ON n.oid = pg_class.relnamespace
                 WHERE i.exact_schema <> ''
+                  AND pg_class.reltype <> 0
                   AND n.nspname = i.exact_schema
                   AND pg_class.relname = i.exact_type
             )
@@ -248,45 +252,70 @@ func foldASCIIUpper(b byte) byte {
 // parseLoadTypeName splits a possibly schema-qualified type name and removes
 // SQL identifier quotes. Unquoted portions fold ASCII A-Z only, matching
 // PostgreSQL's identifier folding. Quoted portions are case-sensitive.
-func parseLoadTypeName(typeName string) loadTypeNameParts {
+func parseLoadTypeName(typeName string) (loadTypeNameParts, bool) {
 	var exactParts []string
 	var foldedParts []string
-	var exact strings.Builder
-	var folded strings.Builder
-	inQuotes := false
+	pos := 0
 
-	finishPart := func() {
+	for {
+		if pos >= len(typeName) {
+			return loadTypeNameParts{}, false
+		}
+
+		var exact strings.Builder
+		var folded strings.Builder
+		if typeName[pos] == '"' {
+			pos++
+			closed := false
+			for pos < len(typeName) {
+				c := typeName[pos]
+				if c == '"' {
+					if pos+1 < len(typeName) && typeName[pos+1] == '"' {
+						exact.WriteByte('"')
+						folded.WriteByte('"')
+						pos += 2
+						continue
+					}
+					closed = true
+					pos++
+					break
+				}
+				exact.WriteByte(c)
+				folded.WriteByte(c)
+				pos++
+			}
+			if !closed || exact.Len() == 0 {
+				return loadTypeNameParts{}, false
+			}
+			if pos < len(typeName) && typeName[pos] != '.' {
+				return loadTypeNameParts{}, false
+			}
+		} else {
+			for pos < len(typeName) && typeName[pos] != '.' {
+				c := typeName[pos]
+				if c == '"' {
+					return loadTypeNameParts{}, false
+				}
+				exact.WriteByte(c)
+				folded.WriteByte(foldASCIIUpper(c))
+				pos++
+			}
+			if exact.Len() == 0 {
+				return loadTypeNameParts{}, false
+			}
+		}
+
 		exactParts = append(exactParts, exact.String())
 		foldedParts = append(foldedParts, folded.String())
-		exact.Reset()
-		folded.Reset()
+		if pos == len(typeName) {
+			break
+		}
+		pos++
 	}
 
-	for i := 0; i < len(typeName); i++ {
-		c := typeName[i]
-		if c == '"' {
-			if inQuotes && i+1 < len(typeName) && typeName[i+1] == '"' {
-				exact.WriteByte('"')
-				folded.WriteByte('"')
-				i++
-				continue
-			}
-			inQuotes = !inQuotes
-			continue
-		}
-		if c == '.' && !inQuotes {
-			finishPart()
-			continue
-		}
-
-		exact.WriteByte(c)
-		if inQuotes {
-			folded.WriteByte(c)
-		} else {
-			folded.WriteByte(foldASCIIUpper(c))
-		}
+	if len(exactParts) > 2 {
+		return loadTypeNameParts{}, false
 	}
-	finishPart()
 
 	if len(exactParts) == 2 {
 		return loadTypeNameParts{
@@ -294,13 +323,13 @@ func parseLoadTypeName(typeName string) loadTypeNameParts {
 			exactType:    exactParts[1],
 			foldedSchema: foldedParts[0],
 			foldedType:   foldedParts[1],
-		}
+		}, true
 	}
 
 	return loadTypeNameParts{
-		exactType:  strings.Join(exactParts, "."),
-		foldedType: strings.Join(foldedParts, "."),
-	}
+		exactType:  exactParts[0],
+		foldedType: foldedParts[0],
+	}, true
 }
 
 type derivedTypeInfo struct {
@@ -332,11 +361,13 @@ func (c *Conn) LoadTypes(ctx context.Context, typeNames []string) ([]*pgtype.Typ
 	foldedSchemas := make([]string, len(typeNames))
 	foldedTypes := make([]string, len(typeNames))
 	for i, typeName := range typeNames {
-		parts := parseLoadTypeName(typeName)
-		exactSchemas[i] = parts.exactSchema
-		exactTypes[i] = parts.exactType
-		foldedSchemas[i] = parts.foldedSchema
-		foldedTypes[i] = parts.foldedType
+		parts, valid := parseLoadTypeName(typeName)
+		if valid {
+			exactSchemas[i] = parts.exactSchema
+			exactTypes[i] = parts.exactType
+			foldedSchemas[i] = parts.foldedSchema
+			foldedTypes[i] = parts.foldedType
+		}
 	}
 
 	// Disregard server version errors. This will result in

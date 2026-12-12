@@ -232,6 +232,8 @@ func TestLoadTypesExactAndFoldedNames(t *testing.T) {
 	defaultConnTestRunner.RunTest(context.Background(), t, func(ctx context.Context, t testing.TB, conn *pgx.Conn) {
 		_, err := conn.Exec(ctx, `
 drop schema if exists loadtypes_other cascade;
+drop index if exists "COLOR" cascade;
+drop table if exists loadtypes_color_source cascade;
 drop type if exists color cascade;
 drop type if exists "Color" cascade;
 drop type if exists "a.b" cascade;
@@ -254,10 +256,14 @@ create type COLOR as enum ('lower');
 create type "Color" as enum ('exact');
 create type loadtypes_other."Color" as enum ('other');
 create type "a.b" as enum ('dot');
-create type "a""b" as enum ('quote');`)
+create type "a""b" as enum ('quote');
+create table loadtypes_color_source(id int);
+create index "COLOR" on loadtypes_color_source(id);`)
 		require.NoError(t, err)
 		defer conn.Exec(ctx, `
 drop schema if exists loadtypes_other cascade;
+drop index if exists "COLOR" cascade;
+drop table if exists loadtypes_color_source cascade;
 drop type if exists color cascade;
 drop type if exists "Color" cascade;
 drop type if exists "a.b" cascade;
@@ -314,8 +320,17 @@ where pg_type.typname = $2 and pg_namespace.nspname = $1`, schema, name).Scan(&o
 		require.False(t, containsOID(types, colorOID), "exact Color lookup must not fall back to color")
 
 		types = load("COLOR")
-		require.True(t, containsOID(types, colorOID), "unquoted COLOR lookup must fold to color")
+		require.True(t, containsOID(types, colorOID), "unquoted COLOR lookup must fold to the color OID even when an index named COLOR exists")
 		require.False(t, containsOID(types, exactColorOID), "unquoted COLOR lookup must not return exact Color")
+
+		types = load("public.COLOR")
+		require.True(t, containsOID(types, colorOID), "schema-qualified public.COLOR lookup must fold to the color OID even when an index named public.COLOR exists")
+		require.False(t, containsOID(types, exactColorOID), "schema-qualified public.COLOR lookup must not return exact Color")
+
+		for _, typeName := range []string{`"Color`, `public."Color`, `c"olor"`, `.COLOR`} {
+			types = load(typeName)
+			require.Empty(t, types, "an invalid type name must not resolve to a type the caller did not name")
+		}
 
 		types = loadMany("Color", "COLOR")
 		require.True(t, containsOID(types, exactColorOID), "a mixed lookup must keep exact Color")
