@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -417,6 +418,50 @@ func TestConnect2PasswordFileSocketNames(t *testing.T) {
 	s, err = resolveConnectSettings("user=alice hostaddr=192.0.2.1", ConnectOptions2{})
 	require.NoError(t, err)
 	require.Equal(t, "ip", s.hosts[0].password)
+}
+
+func TestConnect2EmptySettings(t *testing.T) {
+	connect2TestEnv(t)
+	for _, tc := range []struct{ key, env, valid string }{
+		{"sslmode", "PGSSLMODE", "require"},
+		{"sslcertmode", "PGSSLCERTMODE", "allow"},
+		{"sslnegotiation", "PGSSLNEGOTIATION", "postgres"},
+		{"channel_binding", "PGCHANNELBINDING", "prefer"},
+		{"target_session_attrs", "PGTARGETSESSIONATTRS", "any"},
+		{"load_balance_hosts", "PGLOADBALANCEHOSTS", "disable"},
+		{"min_protocol_version", "PGMINPROTOCOLVERSION", "3.0"},
+		{"max_protocol_version", "PGMAXPROTOCOLVERSION", "3.2"},
+		{"gssencmode", "PGGSSENCMODE", "disable"},
+		{"sslcompression", "PGSSLCOMPRESSION", "0"},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			service := filepath.Join(t.TempDir(), "pg_service.conf")
+			require.NoError(t, os.WriteFile(service, []byte("[empty]\n"+tc.key+"=\n[valid]\n"+tc.key+"="+tc.valid+"\n"), 0o600))
+			t.Setenv("PGSERVICEFILE", service)
+			t.Setenv(tc.env, tc.valid)
+			for _, input := range []string{tc.key + "=''", "postgresql:///?" + tc.key + "=", "service=empty"} {
+				_, err := resolveConnectSettings(input, ConnectOptions2{})
+				require.ErrorContains(t, err, tc.key, input)
+			}
+
+			t.Setenv(tc.env, "")
+			_, err := resolveConnectSettings("", ConnectOptions2{})
+			require.ErrorContains(t, err, tc.key)
+			for _, input := range []string{"service=valid", "service=empty " + tc.key + "=" + tc.valid} {
+				s, err := resolveConnectSettings(input, ConnectOptions2{})
+				require.NoError(t, err)
+				require.Equal(t, tc.valid, s.values[tc.key])
+			}
+		})
+	}
+
+	// Other parameters permit empty values, including positional port defaults.
+	s, err := resolveConnectSettings("user=test dbname='' host=a,b port=,6543 sslsni='' require_auth='' ssl_max_protocol_version=''", ConnectOptions2{})
+	require.NoError(t, err)
+	require.Equal(t, "test", s.values["database"])
+	require.Equal(t, defaultPort, strconv.Itoa(int(s.hosts[0].port)))
+	require.EqualValues(t, 6543, s.hosts[1].port)
+	require.Empty(t, s.values["sslsni"])
 }
 
 func TestConnect2TransportSettings(t *testing.T) {
