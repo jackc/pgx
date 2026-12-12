@@ -455,6 +455,25 @@ func TestConnect2RequireClientCertificateWithoutTLS(t *testing.T) {
 	require.Len(t, s.Calls, 1)
 }
 
+func TestConnect2UnknownKeyDiagnostics(t *testing.T) {
+	connect2TestEnv(t)
+	for _, input := range []string{"search_path=private", "postgresql:///?search_path=private"} {
+		for _, allowed := range [][]string{nil, {"search_path"}, {}} {
+			_, err := Connect2(t.Context(), input, ConnectOptions2{ConnStringAllowedKeys: allowed})
+			if allowed != nil && len(allowed) == 0 {
+				require.ErrorContains(t, err, `key "search_path" is not in ConnStringAllowedKeys`)
+			} else {
+				require.ErrorContains(t, err, `unknown connection parameter "search_path"`)
+				require.ErrorContains(t, err, "use options for server settings")
+				require.NotContains(t, err.Error(), "ConnStringAllowedKeys")
+			}
+			require.NotContains(t, err.Error(), "private")
+		}
+	}
+	_, err := Connect2(t.Context(), "keepalives=1", ConnectOptions2{})
+	require.ErrorContains(t, err, `unsupported connection parameter "keepalives"`)
+}
+
 func TestConnect2InputValidationBeforeIO(t *testing.T) {
 	connect2TestEnv(t)
 	for _, input := range []string{"service=missing search_path=secret", "host=a hostaddr=192.0.2.1,192.0.2.2", "hostaddr=not-an-ip", "sslmode=invalid", "sslnegotiation=invalid", "sslnegotiation=direct sslmode=prefer", "sslrootcert=system sslmode=require", "keepalives=1", "statement_cache_capacity=-1"} {
