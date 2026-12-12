@@ -127,6 +127,8 @@ idle count to zero and does not take ownership of the pool.
 | DNS failure or no addresses | Advance logical host |
 | Dial failure / address deadline | Advance address, resetting the deadline for that position |
 | SSLRequest `N`, mode `prefer` | Continue plaintext on that same socket |
+| Invalid TLS mode or version range | Reject the input before dialing |
+| TLS provider or file loading error | Close and stop |
 | TLS handshake failure | Reconnect this address with plaintext if policy allows; otherwise stop |
 | Startup `57P03`, before AuthenticationOk | Advance logical host, skipping its other addresses/transports |
 | Other startup server errors, including `53300` / `28P01` | Retry another permitted transport on this address; stop when exhausted |

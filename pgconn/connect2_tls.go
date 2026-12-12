@@ -6,7 +6,6 @@ import (
 	"crypto/x509"
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 )
@@ -31,11 +30,12 @@ func negotiateTLSWithProvider(ctx context.Context, conn net.Conn, load func(cont
 			return nil, errors.New("server refused or sent invalid TLS negotiation response")
 		}
 	}
-	*phase = "tls-handshake"
+	*phase = "tls-config"
 	config, err := load(ctx)
 	if err != nil {
 		return nil, err
 	}
+	*phase = "tls-handshake"
 	tc := tls.Client(conn, config)
 	if err := tc.HandshakeContext(ctx); err != nil {
 		return nil, err
@@ -58,7 +58,11 @@ func (s *connectSettings) tlsConfig(ctx context.Context, info ConnectionInfo) (*
 	}
 
 	// Keep the material loaded for this attempt for later cancellation requests.
-	c := &tls.Config{InsecureSkipVerify: true}
+	c := &tls.Config{
+		InsecureSkipVerify: true,
+		MinVersion:         s.tlsMinVersion,
+		MaxVersion:         s.tlsMaxVersion,
+	}
 	if material.RootCAs != nil {
 		c.RootCAs = material.RootCAs.Clone()
 	} else if path := v["sslrootcert"]; path != "" {
@@ -122,18 +126,6 @@ func (s *connectSettings) tlsConfig(ctx context.Context, info ConnectionInfo) (*
 		}
 	} else {
 		c.VerifyConnection = material.VerifyConnection
-	}
-	for k, dst := range map[string]*uint16{"ssl_min_protocol_version": &c.MinVersion, "ssl_max_protocol_version": &c.MaxVersion} {
-		if t := s.values[k]; t != "" {
-			ver, ok := map[string]uint16{"TLSv1": tls.VersionTLS10, "TLSv1.1": tls.VersionTLS11, "TLSv1.2": tls.VersionTLS12, "TLSv1.3": tls.VersionTLS13}[t]
-			if !ok {
-				return nil, fmt.Errorf("invalid %s", k)
-			}
-			*dst = ver
-		}
-	}
-	if c.MaxVersion != 0 && c.MinVersion > c.MaxVersion {
-		return nil, errors.New("TLS minimum exceeds maximum")
 	}
 	return c, nil
 }

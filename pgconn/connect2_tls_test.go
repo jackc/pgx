@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/internal/pgmock"
+	"github.com/jackc/pgx/v5/pgproto3"
 	"github.com/stretchr/testify/require"
 )
 
@@ -33,6 +34,73 @@ func connect2Certificate(t *testing.T, name string) ([]byte, []byte, *x509.Certi
 	pk, err := x509.MarshalPKCS8PrivateKey(key)
 	require.NoError(t, err)
 	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pk}), cert
+}
+
+func TestConnect2TLSValidationBeforeDial(t *testing.T) {
+	connect2TestEnv(t)
+	t.Setenv("PGSSLMODE", "verify-full")
+	for _, input := range []string{
+		"sslmode=''",
+		"postgresql://127.0.0.1/db?sslmode=",
+		"sslmode=prefer ssl_min_protocol_version=invalid",
+		"sslmode=disable ssl_max_protocol_version=invalid",
+		"sslmode=prefer ssl_min_protocol_version=TLSv1.3 ssl_max_protocol_version=TLSv1.2",
+		"sslmode=prefer ssl_max_protocol_version=TLSv1.1",
+	} {
+		t.Run(input, func(t *testing.T) {
+			_, err := Connect2(connect2Context(t), input, ConnectOptions2{
+				DialFunc: func(context.Context, string, string) (net.Conn, error) {
+					t.Fatal("dialed with invalid TLS settings")
+					return nil, nil
+				},
+			})
+			var ce *ConnectionError
+			require.ErrorAs(t, err, &ce)
+			require.Equal(t, "input", ce.Phase)
+		})
+	}
+	t.Setenv("PGSSLMODE", "")
+	_, err := resolveConnectSettings("user=test", ConnectOptions2{})
+	require.ErrorContains(t, err, "invalid sslmode")
+
+	s, err := resolveConnectSettings("user=test sslmode=require ssl_min_protocol_version=tlsv1.2 ssl_max_protocol_version=TLSv1.3", ConnectOptions2{})
+	require.NoError(t, err)
+	config, err := s.tlsConfig(t.Context(), ConnectionInfo{Host: "test"})
+	require.NoError(t, err)
+	require.EqualValues(t, tls.VersionTLS12, config.MinVersion)
+	require.EqualValues(t, tls.VersionTLS13, config.MaxVersion)
+}
+
+func TestConnect2TLSConfigFailureStopsFallback(t *testing.T) {
+	connect2TestEnv(t)
+	for _, provider := range []bool{false, true} {
+		s := connect2Fixture(t, pgmock.ConnectionScript{Run: func(c net.Conn) error {
+			b := pgproto3.NewBackend(c, c)
+			if _, err := b.ReceiveStartupMessage(); err != nil {
+				return err
+			}
+			_, err := c.Write([]byte{'S'})
+			return err
+		}}, pgmock.ConnectionScript{Run: connect2OK()})
+		opts := ConnectOptions2{DialFunc: s.Dial}
+		wantErr := os.ErrNotExist
+		if provider {
+			wantErr = errors.New("provider failed")
+			opts.TLSProvider = func(context.Context, ConnectionInfo) (TLSMaterial, error) {
+				return TLSMaterial{}, wantErr
+			}
+		}
+		input := "host=192.0.2.1 user=test sslmode=prefer sslrootcert='" + filepath.Join(t.TempDir(), "missing") + "'"
+		c, err := Connect2(connect2Context(t), input, opts)
+		if c != nil {
+			c.Close(t.Context())
+		}
+		require.ErrorIs(t, err, wantErr)
+		var ce *ConnectionError
+		require.ErrorAs(t, err, &ce)
+		require.Equal(t, "tls-config", ce.Phase)
+		require.Len(t, s.Calls, 1)
+	}
 }
 
 func TestConnect2TLSRefreshIdentityAndProvider(t *testing.T) {

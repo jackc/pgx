@@ -24,6 +24,7 @@ func connect2TestEnv(t *testing.T) {
 		key, _, _ := strings.Cut(e, "=")
 		if strings.HasPrefix(key, "PG") {
 			t.Setenv(key, "")
+			require.NoError(t, os.Unsetenv(key))
 		}
 	}
 }
