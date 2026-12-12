@@ -65,7 +65,7 @@ resolved_input_names(input_name, schema_name, type_name, use_raw) AS (
                 SELECT 1
                 FROM pg_catalog.pg_class
                 WHERE i.exact_schema = ''
-                  AND pg_catalog.pg_table_is_visible(pg_class.oid)
+                  AND pg_catalog.pg_type_is_visible(pg_class.reltype)
                   AND pg_class.reltype <> 0
                   AND pg_class.relname = i.exact_type
             )
@@ -82,6 +82,7 @@ resolved_input_names(input_name, schema_name, type_name, use_raw) AS (
                 SELECT 1
                 FROM pg_catalog.pg_type
                 WHERE i.exact_schema = ''
+                  AND pg_catalog.pg_type_is_visible(pg_type.oid)
                   AND pg_type.typname = i.exact_type
             )
             OR EXISTS (
@@ -100,10 +101,9 @@ selected_classes(oid,reltype) AS (
     -- this query uses the namespace search path, so will match type names without a schema prefix
     SELECT pg_class.oid, pg_class.reltype
     FROM resolved_input_names i
-    JOIN pg_catalog.pg_class ON pg_catalog.pg_table_is_visible(pg_class.oid)
-      AND (
-        (i.use_raw AND pg_class.relname = i.input_name)
-        OR (NOT i.use_raw AND i.schema_name = '' AND pg_class.relname = i.type_name)
+    JOIN pg_catalog.pg_class ON (
+        (i.use_raw AND pg_catalog.pg_table_is_visible(pg_class.oid) AND pg_class.relname = i.input_name)
+        OR (NOT i.use_raw AND i.schema_name = '' AND pg_catalog.pg_type_is_visible(pg_class.reltype) AND pg_class.relname = i.type_name)
       )
 UNION ALL
     -- this query matches schema-qualified raw input exactly, or the parsed schema prefix when raw did not match
@@ -125,7 +125,7 @@ UNION ALL
     FROM resolved_input_names i
     JOIN pg_catalog.pg_type ON (
         (i.use_raw AND pg_type.typname = i.input_name)
-        OR (NOT i.use_raw AND i.schema_name = '' AND pg_type.typname = i.type_name)
+        OR (NOT i.use_raw AND i.schema_name = '' AND pg_catalog.pg_type_is_visible(pg_type.oid) AND pg_type.typname = i.type_name)
     )
 UNION ALL
     SELECT pg_type.oid
@@ -249,6 +249,14 @@ func foldASCIIUpper(b byte) byte {
 	return b
 }
 
+func isUnquotedIdentifierStart(b byte) bool {
+	return b == '_' || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b >= 0x80
+}
+
+func isUnquotedIdentifierContinue(b byte) bool {
+	return isUnquotedIdentifierStart(b) || (b >= '0' && b <= '9') || b == '$'
+}
+
 // parseLoadTypeName splits a possibly schema-qualified type name and removes
 // SQL identifier quotes. Unquoted portions fold ASCII A-Z only, matching
 // PostgreSQL's identifier folding. Quoted portions are case-sensitive.
@@ -291,9 +299,17 @@ func parseLoadTypeName(typeName string) (loadTypeNameParts, bool) {
 				return loadTypeNameParts{}, false
 			}
 		} else {
+			partStart := pos
 			for pos < len(typeName) && typeName[pos] != '.' {
 				c := typeName[pos]
 				if c == '"' {
+					return loadTypeNameParts{}, false
+				}
+				if pos == partStart {
+					if !isUnquotedIdentifierStart(c) {
+						return loadTypeNameParts{}, false
+					}
+				} else if !isUnquotedIdentifierContinue(c) {
 					return loadTypeNameParts{}, false
 				}
 				exact.WriteByte(c)

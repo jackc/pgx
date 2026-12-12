@@ -231,13 +231,25 @@ func TestLoadTypesExactAndFoldedNames(t *testing.T) {
 
 	defaultConnTestRunner.RunTest(context.Background(), t, func(ctx context.Context, t testing.TB, conn *pgx.Conn) {
 		_, err := conn.Exec(ctx, `
+drop schema if exists loadtypes_main cascade;
 drop schema if exists loadtypes_other cascade;
-drop index if exists "COLOR" cascade;
-drop table if exists loadtypes_color_source cascade;
-drop type if exists color cascade;
-drop type if exists "Color" cascade;
-drop type if exists "a.b" cascade;
-drop type if exists "a""b" cascade;`)
+drop schema if exists loadtypes_hidden cascade;
+drop schema if exists "x-y" cascade;`)
+		require.NoError(t, err)
+		defer conn.Exec(ctx, `
+drop schema if exists loadtypes_main cascade;
+drop schema if exists loadtypes_other cascade;
+drop schema if exists loadtypes_hidden cascade;
+drop schema if exists "x-y" cascade;`)
+
+		_, err = conn.Exec(ctx, `
+create schema loadtypes_main;
+create schema loadtypes_other;
+create schema loadtypes_hidden;
+create schema "x-y";`)
+		require.NoError(t, err)
+
+		_, err = conn.Exec(ctx, `set search_path to loadtypes_main`)
 		require.NoError(t, err)
 
 		var encoding string
@@ -245,34 +257,24 @@ drop type if exists "a""b" cascade;`)
 		require.NoError(t, err)
 		utf8Database := encoding == "UTF8"
 
-		if utf8Database {
-			_, err = conn.Exec(ctx, `drop type if exists "Äbc" cascade`)
-			require.NoError(t, err)
-		}
-
 		_, err = conn.Exec(ctx, `
-create schema loadtypes_other;
 create type COLOR as enum ('lower');
 create type "Color" as enum ('exact');
 create type loadtypes_other."Color" as enum ('other');
+create type loadtypes_hidden.color as enum ('hidden');
+create type "x-y"."Color" as enum ('hyphen');
 create type "a.b" as enum ('dot');
 create type "a""b" as enum ('quote');
+create type "with space" as enum ('space');
 create table loadtypes_color_source(id int);
-create index "COLOR" on loadtypes_color_source(id);`)
+create index "COLOR" on loadtypes_color_source(id);
+create table visibility_row(id int);
+create table loadtypes_hidden.visibility_row(id int);`)
 		require.NoError(t, err)
-		defer conn.Exec(ctx, `
-drop schema if exists loadtypes_other cascade;
-drop index if exists "COLOR" cascade;
-drop table if exists loadtypes_color_source cascade;
-drop type if exists color cascade;
-drop type if exists "Color" cascade;
-drop type if exists "a.b" cascade;
-drop type if exists "a""b" cascade;`)
 
 		if utf8Database {
 			_, err = conn.Exec(ctx, `create type ÄBC as enum ('utf8')`)
 			require.NoError(t, err)
-			defer conn.Exec(ctx, `drop type if exists "Äbc" cascade`)
 		}
 
 		oidForName := func(schema, name string) uint32 {
@@ -287,12 +289,29 @@ where pg_type.typname = $2 and pg_namespace.nspname = $1`, schema, name).Scan(&o
 			return oid
 		}
 
-		colorOID := oidForName("public", "color")
-		exactColorOID := oidForName("public", "Color")
+		rowTypeOIDForName := func(schema, name string) uint32 {
+			t.Helper()
+			var oid uint32
+			err = conn.QueryRow(ctx, `
+select pg_class.reltype
+from pg_class
+join pg_namespace on pg_namespace.oid = pg_class.relnamespace
+where pg_class.relname = $2 and pg_namespace.nspname = $1`, schema, name).Scan(&oid)
+			require.NoError(t, err)
+			return oid
+		}
+
+		colorOID := oidForName("loadtypes_main", "color")
+		exactColorOID := oidForName("loadtypes_main", "Color")
 		otherExactColorOID := oidForName("loadtypes_other", "Color")
-		colorArrayOID := oidForName("public", "_color")
-		dotOID := oidForName("public", "a.b")
-		quoteOID := oidForName("public", `a"b`)
+		hiddenColorOID := oidForName("loadtypes_hidden", "color")
+		hyphenExactColorOID := oidForName("x-y", "Color")
+		colorArrayOID := oidForName("loadtypes_main", "_color")
+		dotOID := oidForName("loadtypes_main", "a.b")
+		quoteOID := oidForName("loadtypes_main", `a"b`)
+		spaceOID := oidForName("loadtypes_main", "with space")
+		visibilityRowOID := rowTypeOIDForName("loadtypes_main", "visibility_row")
+		hiddenVisibilityRowOID := rowTypeOIDForName("loadtypes_hidden", "visibility_row")
 
 		containsOID := func(types []*pgtype.Type, oid uint32) bool {
 			for _, typ := range types {
@@ -320,69 +339,90 @@ where pg_type.typname = $2 and pg_namespace.nspname = $1`, schema, name).Scan(&o
 		require.False(t, containsOID(types, colorOID), "exact Color lookup must not fall back to color")
 
 		types = load("COLOR")
-		require.True(t, containsOID(types, colorOID), "unquoted COLOR lookup must fold to the color OID even when an index named COLOR exists")
+		require.True(t, containsOID(types, colorOID), "unquoted COLOR lookup must fold to the visible color OID even when an index named COLOR exists")
 		require.False(t, containsOID(types, exactColorOID), "unquoted COLOR lookup must not return exact Color")
+		require.False(t, containsOID(types, hiddenColorOID), "unquoted COLOR lookup must not return the color type outside search_path")
 
-		types = load("public.COLOR")
-		require.True(t, containsOID(types, colorOID), "schema-qualified public.COLOR lookup must fold to the color OID even when an index named public.COLOR exists")
-		require.False(t, containsOID(types, exactColorOID), "schema-qualified public.COLOR lookup must not return exact Color")
+		types = load(`LOADTYPES_HIDDEN.COLOR`)
+		require.True(t, containsOID(types, hiddenColorOID), "an explicitly schema-qualified lookup must fold and load the hidden color OID")
 
-		for _, typeName := range []string{`"Color`, `public."Color`, `c"olor"`, `.COLOR`} {
+		types = load("loadtypes_main.COLOR")
+		require.True(t, containsOID(types, colorOID), "schema-qualified loadtypes_main.COLOR lookup must fold to the color OID even when an index named COLOR exists")
+		require.False(t, containsOID(types, exactColorOID), "schema-qualified loadtypes_main.COLOR lookup must not return exact Color")
+
+		for _, typeName := range []string{`"Color`, `loadtypes_main."Color`, `c"olor"`, `.COLOR`, `x-y."Color"`} {
 			types = load(typeName)
 			require.Empty(t, types, "an invalid type name must not resolve to a type the caller did not name")
 		}
+
+		types = load(`"x-y"."Color"`)
+		require.True(t, containsOID(types, hyphenExactColorOID), "a quoted schema with characters invalid in an unquoted identifier must still load")
+
+		types = load("with space")
+		require.True(t, containsOID(types, spaceOID), "raw exact lookup must still load a type whose name contains a space")
+
+		types = load("WITH SPACE")
+		require.Empty(t, types, "an unquoted name with a space must not be folded to a type that requires quoting")
 
 		types = loadMany("Color", "COLOR")
 		require.True(t, containsOID(types, exactColorOID), "a mixed lookup must keep exact Color")
 		require.True(t, containsOID(types, colorOID), "a mixed lookup must still fold COLOR to color")
 
 		types = load("_COLOR")
-		require.True(t, containsOID(types, colorArrayOID), "unquoted _COLOR lookup must fold to the color array")
+		require.True(t, containsOID(types, colorArrayOID), "unquoted _COLOR lookup must fold to the visible color array")
 		require.True(t, containsOID(types, colorOID), "loading the color array must also load its enum element type")
+		require.False(t, containsOID(types, hiddenColorOID), "unquoted _COLOR lookup must not load the hidden color type")
 
-		types = load("PUBLIC.COLOR")
-		require.True(t, containsOID(types, colorOID), "schema-qualified PUBLIC.COLOR lookup must fold to public.color")
-		require.False(t, containsOID(types, exactColorOID), "schema-qualified PUBLIC.COLOR lookup must not return exact Color")
+		types = load("LOADTYPES_MAIN.COLOR")
+		require.True(t, containsOID(types, colorOID), "schema-qualified LOADTYPES_MAIN.COLOR lookup must fold to loadtypes_main.color")
+		require.False(t, containsOID(types, exactColorOID), "schema-qualified LOADTYPES_MAIN.COLOR lookup must not return exact Color")
+
+		types = load("VISIBILITY_ROW")
+		require.True(t, containsOID(types, visibilityRowOID), "unquoted VISIBILITY_ROW lookup must fold to the visible relation row type")
+		require.False(t, containsOID(types, hiddenVisibilityRowOID), "unquoted VISIBILITY_ROW lookup must not return the hidden relation row type")
+
+		types = load("LOADTYPES_HIDDEN.VISIBILITY_ROW")
+		require.True(t, containsOID(types, hiddenVisibilityRowOID), "an explicitly schema-qualified lookup must load the hidden relation row type")
 
 		types = load(`"Color"`)
 		require.True(t, containsOID(types, exactColorOID), "quoted Color lookup must return the exact catalog OID")
 		require.False(t, containsOID(types, colorOID), "quoted Color lookup must not fall back to color")
 
-		types = load(`public."Color"`)
-		require.True(t, containsOID(types, exactColorOID), "schema-qualified quoted Color lookup must return the public catalog OID")
+		types = load(`loadtypes_main."Color"`)
+		require.True(t, containsOID(types, exactColorOID), "schema-qualified quoted Color lookup must return the loadtypes_main catalog OID")
 		require.False(t, containsOID(types, colorOID), "schema-qualified quoted Color lookup must not fall back to color")
 		require.False(t, containsOID(types, otherExactColorOID), "schema-qualified quoted Color lookup must not return the same-named type in another schema")
 
 		types = load(`loadtypes_other."Color"`)
 		require.True(t, containsOID(types, otherExactColorOID), "the second schema lookup must return its own quoted Color OID")
-		require.False(t, containsOID(types, exactColorOID), "the second schema lookup must not return the public quoted Color OID")
+		require.False(t, containsOID(types, exactColorOID), "the second schema lookup must not return the loadtypes_main quoted Color OID")
 
 		types = load("a.b")
 		require.True(t, containsOID(types, dotOID), "raw dotted lookup must return the literal a.b catalog OID")
 
-		types = load("public.a.b")
+		types = load("loadtypes_main.a.b")
 		require.True(t, containsOID(types, dotOID), "raw schema-qualified dotted lookup must return the literal a.b catalog OID")
 
 		types = load(`"a.b"`)
 		require.True(t, containsOID(types, dotOID), "SQL-quoted dotted lookup must return the literal a.b catalog OID")
 
-		types = load(`public."a.b"`)
+		types = load(`loadtypes_main."a.b"`)
 		require.True(t, containsOID(types, dotOID), "schema-qualified SQL-quoted dotted lookup must return the literal a.b catalog OID")
 
 		types = load("a\"b")
 		require.True(t, containsOID(types, quoteOID), "raw quote-containing lookup must return the literal quote catalog OID")
 
-		types = load("public.a\"b")
+		types = load("loadtypes_main.a\"b")
 		require.True(t, containsOID(types, quoteOID), "raw schema-qualified quote-containing lookup must return the literal quote catalog OID")
 
 		types = load(`"a""b"`)
 		require.True(t, containsOID(types, quoteOID), "SQL-quoted quote-containing lookup must return the literal quote catalog OID")
 
-		types = load(`public."a""b"`)
+		types = load(`loadtypes_main."a""b"`)
 		require.True(t, containsOID(types, quoteOID), "schema-qualified SQL-quoted quote-containing lookup must return the literal quote catalog OID")
 
 		if utf8Database {
-			utf8OID := oidForName("public", "Äbc")
+			utf8OID := oidForName("loadtypes_main", "Äbc")
 
 			types = load("Äbc")
 			require.True(t, containsOID(types, utf8OID), "exact UTF-8 catalog name must match")
