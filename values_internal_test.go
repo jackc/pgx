@@ -2,6 +2,8 @@ package pgx
 
 import (
 	"encoding/binary"
+	"math"
+	"strconv"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgtype"
@@ -90,4 +92,23 @@ func TestEncodeCopyValuePreservesArrayDimensions(t *testing.T) {
 		require.Len(t, binaryValue, 4)
 		require.EqualValues(t, 42, int32(binary.BigEndian.Uint32(binaryValue)))
 	})
+}
+
+func TestCopyFieldLen(t *testing.T) {
+	n, err := copyFieldLen(0)
+	require.NoError(t, err)
+	require.EqualValues(t, 0, n)
+
+	n, err = copyFieldLen(maxCopyFieldLen)
+	require.NoError(t, err)
+	require.EqualValues(t, maxCopyFieldLen, n)
+
+	for _, tooLong := range []int64{maxCopyFieldLen + 1, math.MaxInt32, math.MaxInt32 + 1, 1<<32 + 16} {
+		if tooLong > math.MaxInt32 && strconv.IntSize < 64 {
+			continue // int cannot hold this length
+		}
+		// 1<<32 + 16 would be truncated to 16 if it were written as an int32.
+		_, err = copyFieldLen(int(tooLong))
+		require.Error(t, err, "length %d", tooLong)
+	}
 }

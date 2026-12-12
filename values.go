@@ -2,6 +2,7 @@ package pgx
 
 import (
 	"errors"
+	"fmt"
 
 	"github.com/jackc/pgx/v5/internal/pgio"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -38,9 +39,27 @@ func encodeCopyValue(m *pgtype.Map, buf []byte, oid uint32, arg any) ([]byte, er
 
 	if argBuf != nil {
 		buf = argBuf
-		pgio.SetInt32(buf[sp:], int32(len(buf[sp:])-4))
+		n, err := copyFieldLen(len(buf[sp:]) - 4)
+		if err != nil {
+			return nil, err
+		}
+		pgio.SetInt32(buf[sp:], n)
 	}
 	return buf, nil
+}
+
+// maxCopyFieldLen is the largest field PostgreSQL accepts in a binary COPY stream. The server reads each field into a
+// buffer that must stay below MaxAllocSize (0x3fffffff), so it rejects anything larger.
+const maxCopyFieldLen = 0x3fffffff - 1
+
+// copyFieldLen returns n as the int32 length that prefixes a field in a binary COPY stream. It returns an error if n is
+// larger than PostgreSQL accepts. Above math.MaxInt32 the length would also be truncated, and PostgreSQL would read the
+// rest of the value as further COPY data.
+func copyFieldLen(n int) (int32, error) {
+	if n > maxCopyFieldLen {
+		return 0, fmt.Errorf("copy field too large: %d bytes (maximum %d)", n, maxCopyFieldLen)
+	}
+	return int32(n), nil
 }
 
 func tryScanStringCopyValueThenEncode(m *pgtype.Map, buf []byte, oid uint32, arg any) ([]byte, error) {
