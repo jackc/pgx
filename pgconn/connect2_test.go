@@ -665,6 +665,44 @@ func TestConnect2InputErrorsDoNotRetainSecrets(t *testing.T) {
 	}
 }
 
+func TestConnect2LegacyAfterNetConnectConfigChanges(t *testing.T) {
+	connect2TestEnv(t)
+	ctx := connect2Context(t)
+	s := connect2Fixture(t, pgmock.ConnectionScript{Run: func(c net.Conn) error {
+		script := pgmock.Script{Steps: []pgmock.Step{
+			pgmock.ExpectMessage(&pgproto3.StartupMessage{
+				ProtocolVersion: pgproto3.ProtocolVersion30,
+				Parameters:      map[string]string{"user": "new_user", "database": "new_db", "application_name": "from_hook"},
+			}),
+			pgmock.SendMessage(&pgproto3.AuthenticationCleartextPassword{}),
+			pgmock.ExpectMessage(&pgproto3.PasswordMessage{Password: "new_password"}),
+			pgmock.SendMessage(&pgproto3.AuthenticationOk{}),
+			pgmock.SendMessage(&pgproto3.ReadyForQuery{TxStatus: 'I'}),
+			pgmock.WaitForClose(),
+		}}
+		return script.Run(pgproto3.NewBackend(c, c))
+	}})
+	config, err := ParseConfig("host=192.0.2.1 user=old_user dbname=old_db password=old_password sslmode=disable")
+	require.NoError(t, err)
+	config.DialFunc = s.Dial
+	var validated ConnectionInfo
+	config.AfterNetConnect = func(_ context.Context, cfg *Config, c net.Conn) (net.Conn, error) {
+		cfg.User, cfg.Database, cfg.Password = "new_user", "new_db", "new_password"
+		cfg.RuntimeParams = map[string]string{"application_name": "from_hook"}
+		cfg.ValidateConnect = func(_ context.Context, conn *PgConn) error {
+			validated = conn.ConnectionInfo()
+			return nil
+		}
+		return c, nil
+	}
+	conn, err := ConnectConfig(ctx, config)
+	require.NoError(t, err)
+	defer conn.Close(ctx)
+	require.Equal(t, "new_user", validated.User)
+	require.Equal(t, "new_db", validated.Database)
+	require.Equal(t, validated, conn.ConnectionInfo())
+}
+
 func TestConnect2LegacyAfterNetConnectFailureCleanup(t *testing.T) {
 	connect2TestEnv(t)
 	for _, hookErr := range []error{errors.New("wrapper failed"), nil} {
