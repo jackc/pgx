@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 # Start and stop the database servers supervised by this checkout's process-compose instance.
-# PostgreSQL 18 is the always-on development default; every other test target is disabled at
+# PostgreSQL 19 is the always-on development default; every other test target is disabled at
 # supervisor startup and can be started manually. Test runs use with_temporary_target so a server
 # they start is stopped afterwards, while a server a developer prewarmed is left alone.
 
@@ -52,7 +52,7 @@ module DevServices
     unless status.success?
       raise Error, <<~MSG.chomp
         the development supervisor is not running.
-        Start PostgreSQL 18 and the on-demand database supervisor with:
+        Start PostgreSQL 19 and the on-demand database supervisor with:
             mise run dev
         Or, detached:
             mise run dev -- -D && mise run dev:wait

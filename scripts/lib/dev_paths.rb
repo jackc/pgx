@@ -37,10 +37,10 @@ module DevPaths
   # The PostgreSQL majors this project tests against, oldest first. This list is the source for
   # port-tamer.toml's PGPORT_<major> entries, process-compose.yaml's processes, and the pg<major>
   # test targets — keep the three in step.
-  PG_MAJORS = [14, 15, 16, 17, 18].freeze
+  PG_MAJORS = [15, 16, 17, 18, 19].freeze
 
   # The major a bare `go test ./...` and a bare `./test.sh` run against.
-  DEFAULT_PG_MAJOR = 18
+  DEFAULT_PG_MAJOR = PG_MAJORS.last
 
   # A PGDATA is not portable across platforms: a cluster initdb'd by the Linux devcontainer cannot
   # be read by a native macOS server, and one checkout may be opened both ways. Keying the runtime
