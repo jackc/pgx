@@ -113,6 +113,12 @@ rotate. A provider can replace trust roots or client certificates, but cannot
 weaken string-selected verification, change SNI policy, or enable a prohibited
 transport. Additional verification extends built-in verification.
 
+`sslcertmode=allow` (the default) lets the client send a certificate when the
+server asks for one. `disable` skips client certificate files and ignores
+provider-supplied client certificates. `require` checks that the server asked
+for a certificate and the client sent one before accepting the connection.
+This check does not establish that the server validated the certificate.
+
 Hook order is network/TLS setup, authentication/startup, target selection,
 application validation, low-level `AfterConnect`, pgx cache setup,
 pgx `AfterConnect`, then pool admission. Validation rejects the entire logical
@@ -175,8 +181,9 @@ including Unix socket fallbacks, and preserves TLS and variable-length keys.
 | Compiled-in libpq defaults / system service directory | Go/platform defaults; no inferred libpq build paths |
 | `client_encoding=auto` | Explicitly unsupported; supply encoding |
 | Socket keepalive parameters / tcp_user_timeout / requirepeer | Explicitly unsupported string controls; custom DialFunc is available |
-| CRL, sslcertmode, sslcompression, key logging, engines | Explicitly unsupported |
-| GSS encryption/delegation, SSPI, SCRAM key options, LDAP services | Explicitly unsupported / separate projects |
+| Client certificates | All three `sslcertmode` values are supported |
+| TLS compression and GSS encryption | Only `sslcompression=0` and `gssencmode=disable` are accepted |
+| CRL, key logging, engines, GSS delegation, SSPI, SCRAM key options, LDAP services | Explicitly unsupported |
 | OpenSSL certificate-name and key-format corner cases | Go crypto/x509 and crypto/tls semantics; not an OpenSSL emulation |
 
 The capability matrix is intentionally narrower than libpq. Legacy APIs remain

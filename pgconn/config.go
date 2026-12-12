@@ -1208,7 +1208,12 @@ func (c *Config) prepareTLSConfigForConnect(config *tls.Config) (*tls.Config, *s
 			config.GetClientCertificate = loader
 		}
 	}
-	switch c.SSLCertMode {
+	return applySSLCertMode(config, c.SSLCertMode)
+}
+
+// applySSLCertMode keeps the certificate exchange state local to one handshake.
+func applySSLCertMode(config *tls.Config, mode string) (*tls.Config, *sslCertState) {
+	switch mode {
 	case "disable":
 		config = config.Clone()
 		config.Certificates = nil

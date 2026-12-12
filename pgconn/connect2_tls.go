@@ -71,21 +71,23 @@ func (s *connectSettings) tlsConfig(ctx context.Context, info ConnectionInfo) (*
 			return nil, err
 		}
 	}
-	if material.Certificates != nil {
+	if v["sslcertmode"] != "disable" {
 		c.Certificates = material.Certificates
-	} else if cert, key := v["sslcert"], v["sslkey"]; cert != "" || key != "" {
-		if cert == "" || key == "" {
-			return nil, errors.New(`both "sslcert" and "sslkey" are required`)
+		cert, key := v["sslcert"], v["sslkey"]
+		if c.Certificates == nil && (cert != "" || key != "") {
+			if cert == "" || key == "" {
+				return nil, errors.New(`both "sslcert" and "sslkey" are required`)
+			}
+			var opts ParseConfigOptions
+			if s.options.GetSSLPassword != nil {
+				opts.GetSSLPassword = func(context.Context) string { return s.options.GetSSLPassword(ctx) }
+			}
+			pair, _, err := loadClientCertificate(cert, key, v["sslpassword"], opts)
+			if err != nil {
+				return nil, err
+			}
+			c.Certificates = []tls.Certificate{pair}
 		}
-		var opts ParseConfigOptions
-		if s.options.GetSSLPassword != nil {
-			opts.GetSSLPassword = func(context.Context) string { return s.options.GetSSLPassword(ctx) }
-		}
-		pair, _, err := loadClientCertificate(cert, key, v["sslpassword"], opts)
-		if err != nil {
-			return nil, err
-		}
-		c.Certificates = []tls.Certificate{pair}
 	}
 
 	mode := v["sslmode"]

@@ -35,8 +35,8 @@ type connectSettings struct {
 }
 
 var (
-	connect2Keys            = strings.Fields(`host hostaddr port database user password passfile connect_timeout sslmode sslnegotiation sslcert sslkey sslrootcert sslpassword sslsni ssl_min_protocol_version ssl_max_protocol_version target_session_attrs load_balance_hosts channel_binding require_auth min_protocol_version max_protocol_version service servicefile options application_name fallback_application_name client_encoding timezone krbsrvname krbspn statement_cache_capacity description_cache_capacity default_query_exec_mode`)
-	unsupportedConnect2Keys = strings.Fields(`keepalives keepalives_idle keepalives_interval keepalives_count tcp_user_timeout requirepeer sslcompression sslcertmode sslcrl sslcrldir sslkeylogfile gssencmode gsslib gssdelegation replication requirepass scram_client_key scram_server_key oauth_issuer oauth_client_id oauth_client_secret oauth_scope`)
+	connect2Keys            = strings.Fields(`host hostaddr port database user password passfile connect_timeout sslmode sslnegotiation sslcert sslcertmode sslcompression sslkey sslrootcert sslpassword sslsni ssl_min_protocol_version ssl_max_protocol_version target_session_attrs load_balance_hosts channel_binding require_auth min_protocol_version max_protocol_version service servicefile options application_name fallback_application_name client_encoding timezone krbsrvname krbspn gssencmode statement_cache_capacity description_cache_capacity default_query_exec_mode`)
+	unsupportedConnect2Keys = strings.Fields(`keepalives keepalives_idle keepalives_interval keepalives_count tcp_user_timeout requirepeer sslcrl sslcrldir sslkeylogfile gsslib gssdelegation replication requirepass scram_client_key scram_server_key oauth_issuer oauth_client_id oauth_client_secret oauth_scope`)
 )
 
 func validateConnect2Keys(values map[string]string) error {
@@ -99,7 +99,7 @@ func resolveConnectSettings(connString string, opts ConnectOptions2) (*connectSe
 	if mode, ok := os.LookupEnv("PGSSLMODE"); ok {
 		env["sslmode"] = mode
 	}
-	for k, v := range map[string]string{"PGHOSTADDR": "hostaddr", "PGLOADBALANCEHOSTS": "load_balance_hosts", "PGCLIENTENCODING": "client_encoding", "PGSSLMINPROTOCOLVERSION": "ssl_min_protocol_version", "PGSSLMAXPROTOCOLVERSION": "ssl_max_protocol_version"} {
+	for k, v := range map[string]string{"PGHOSTADDR": "hostaddr", "PGLOADBALANCEHOSTS": "load_balance_hosts", "PGCLIENTENCODING": "client_encoding", "PGSSLMINPROTOCOLVERSION": "ssl_min_protocol_version", "PGSSLMAXPROTOCOLVERSION": "ssl_max_protocol_version", "PGGSSENCMODE": "gssencmode", "PGSSLCOMPRESSION": "sslcompression"} {
 		if s := os.Getenv(k); s != "" {
 			env[v] = s
 		}
@@ -143,10 +143,19 @@ func resolveConnectSettings(connString string, opts ConnectOptions2) (*connectSe
 	if v["application_name"] == "" {
 		v["application_name"] = v["fallback_application_name"]
 	}
-	for k, d := range map[string]string{"sslmode": "prefer", "sslnegotiation": "postgres", "sslsni": "1", "channel_binding": "prefer", "load_balance_hosts": "disable", "target_session_attrs": "any", "min_protocol_version": "3.0"} {
+	for k, d := range map[string]string{"sslmode": "prefer", "sslcertmode": "allow", "sslnegotiation": "postgres", "sslsni": "1", "channel_binding": "prefer", "load_balance_hosts": "disable", "target_session_attrs": "any", "min_protocol_version": "3.0"} {
 		if _, present := v[k]; !present {
 			v[k] = d
 		}
+	}
+	if _, err := parseSSLCertMode(v["sslcertmode"]); err != nil {
+		return nil, errors.New("invalid sslcertmode")
+	}
+	if mode, ok := v["gssencmode"]; ok && mode != "disable" {
+		return nil, errors.New("only gssencmode=disable is supported")
+	}
+	if compression, ok := v["sslcompression"]; ok && compression != "0" {
+		return nil, errors.New("only sslcompression=0 is supported")
 	}
 	if v["sslrootcert"] == "system" {
 		if mode, ok := inputs["sslmode"]; ok && mode != "verify-full" {

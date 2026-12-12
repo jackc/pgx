@@ -400,7 +400,17 @@ func connectAttempt(ctx context.Context, config *connectionRuntime, connectConfi
 		phase = "ssl-request"
 		pgConn.contextWatcher = ctxwatch.NewContextWatcher(&DeadlineContextWatcherHandler{Conn: pgConn.conn})
 		pgConn.contextWatcher.Watch(ctx)
-		tlsConn, tlsErr := negotiateTLSWithProvider(ctx, pgConn.conn, connectConfig.tlsConfigFunc, config.SSLNegotiation, connectConfig.allowPlaintext, &phase)
+		load := func(ctx context.Context) (*tls.Config, error) {
+			tlsConfig, err := connectConfig.tlsConfigFunc(ctx)
+			if err != nil {
+				return nil, err
+			}
+			// Retain the material for cancellation without the startup handshake's state.
+			pgConn.tlsConfig = tlsConfig
+			tlsConfig, sslCert = applySSLCertMode(tlsConfig, config.SSLCertMode)
+			return tlsConfig, nil
+		}
+		tlsConn, tlsErr := negotiateTLSWithProvider(ctx, pgConn.conn, load, config.SSLNegotiation, connectConfig.allowPlaintext, &phase)
 		pgConn.contextWatcher.Unwatch()
 		if tlsErr != nil {
 			pgConn.conn.Close()
@@ -409,7 +419,6 @@ func connectAttempt(ctx context.Context, config *connectionRuntime, connectConfi
 		pgConn.conn = tlsConn
 		if tc, ok := tlsConn.(*tls.Conn); ok {
 			pgConn.negotiatedTLS = tc
-			pgConn.tlsConfig = connectConfig.tlsConfig
 		} else {
 			connectConfig.usedPlaintext = true
 		}
@@ -565,7 +574,7 @@ func connectAttempt(ctx context.Context, config *connectionRuntime, connectConfi
 			pgConn.secretKey = msg.SecretKey
 
 		case *pgproto3.AuthenticationOk:
-			if legacy != nil && legacy.SSLCertMode == "require" {
+			if config.SSLCertMode == "require" {
 				if err := sslCert.checkRequired(); err != nil {
 					pgConn.conn.Close()
 					return nil, newPerDialConnectError("sslcertmode check failed", err)
@@ -634,7 +643,7 @@ func connectAttempt(ctx context.Context, config *connectionRuntime, connectConfi
 		case *pgproto3.ReadyForQuery:
 			// Preserve terminal sslcertmode failures even for malformed startup
 			// sequences that omit AuthenticationOk.
-			if legacy != nil && legacy.SSLCertMode == "require" {
+			if config.SSLCertMode == "require" {
 				if err := sslCert.checkRequired(); err != nil {
 					pgConn.conn.Close()
 					return nil, newPerDialConnectError("sslcertmode check failed", err)
