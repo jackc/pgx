@@ -251,7 +251,7 @@ func resolveConnectSettings(connString string, opts ConnectOptions2) (*connectSe
 			}
 		}
 		if name == "" && addr == "" {
-			name = defaultHost()
+			name = defaults["host"]
 		}
 		portText := ports[0]
 		if len(ports) > 1 {
@@ -276,7 +276,9 @@ func resolveConnectSettings(connString string, opts ConnectOptions2) (*connectSe
 					if name == "" {
 						name = h.address
 					}
-					if isAbsolutePath(name) || strings.HasPrefix(name, "@") {
+					// Only the default socket directory matches localhost. Other
+					// socket names can have their own credentials in the same file.
+					if name == defaults["host"] {
 						name = "localhost"
 					}
 					h.password = pf.FindPassword(name, strconv.Itoa(int(h.port)), v["database"], v["user"])
