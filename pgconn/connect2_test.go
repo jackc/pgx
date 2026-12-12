@@ -155,6 +155,61 @@ func TestConnect2StartupTransitions(t *testing.T) {
 	}
 }
 
+func TestConnect2ServerErrorDuringSASL(t *testing.T) {
+	for _, tc := range []struct {
+		mechanism, code string
+		wantFailover    bool
+	}{
+		{"SCRAM-SHA-256", "57P03", true},
+		{"OAUTHBEARER", "57P03", true},
+		{"SCRAM-SHA-256", "28P01", false},
+	} {
+		t.Run(tc.mechanism+"/"+tc.code, func(t *testing.T) {
+			connect2TestEnv(t)
+			ctx := connect2Context(t)
+			s := connect2Fixture(t, pgmock.ConnectionScript{Run: func(c net.Conn) error {
+				b := pgproto3.NewBackend(c, c)
+				b.SetAuthType(pgproto3.AuthTypeSASL)
+				script := pgmock.Script{Steps: []pgmock.Step{
+					pgmock.ExpectAnyMessage(&pgproto3.StartupMessage{}),
+					pgmock.SendMessage(&pgproto3.AuthenticationSASL{AuthMechanisms: []string{tc.mechanism}}),
+					pgmock.ExpectAnyMessage(&pgproto3.SASLInitialResponse{}),
+					pgmock.SendMessage(&pgproto3.ErrorResponse{Severity: "FATAL", Code: tc.code, Message: "fixture"}),
+				}}
+				return script.Run(b)
+			}}, pgmock.ConnectionScript{Address: "192.0.2.2:5432", Run: connect2OK()})
+			c, err := Connect2(ctx, "host=192.0.2.1,192.0.2.2 user=test sslmode=disable", ConnectOptions2{
+				DialFunc:           s.Dial,
+				OAuthTokenProvider: func(context.Context) (string, error) { return "test-token", nil },
+			})
+			if tc.wantFailover {
+				require.NoError(t, err)
+				defer c.Close(ctx)
+				require.Equal(t, "192.0.2.2", c.ConnectionInfo().Host)
+			} else {
+				var pe *PgError
+				require.ErrorAs(t, err, &pe)
+				require.Equal(t, tc.code, pe.Code)
+				require.Len(t, s.Calls, 1)
+			}
+		})
+	}
+}
+
+func TestConnect2ProviderErrorDoesNotRetry(t *testing.T) {
+	connect2TestEnv(t)
+	s := connect2Fixture(t, pgmock.ConnectionScript{Run: connect2Server(
+		&pgproto3.AuthenticationSASL{AuthMechanisms: []string{"OAUTHBEARER"}},
+	)})
+	providerErr := &PgError{Code: "57P03", Message: "token database unavailable"}
+	_, err := Connect2(connect2Context(t), "host=192.0.2.1,192.0.2.2 user=test sslmode=allow", ConnectOptions2{
+		DialFunc:           s.Dial,
+		OAuthTokenProvider: func(context.Context) (string, error) { return "", providerErr },
+	})
+	require.ErrorIs(t, err, providerErr)
+	require.Len(t, s.Calls, 1)
+}
+
 func TestConnect2AllowRetriesStartupErrorWithTLS(t *testing.T) {
 	connect2TestEnv(t)
 	s := connect2Fixture(t, pgmock.ConnectionScript{Run: connect2Server(&pgproto3.ErrorResponse{Severity: "FATAL", Code: "28P01", Message: "fixture"})}, pgmock.ConnectionScript{Run: func(c net.Conn) error {

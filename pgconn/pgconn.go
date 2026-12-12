@@ -517,6 +517,16 @@ func connectAttempt(ctx context.Context, config *connectionRuntime, connectConfi
 	}
 	clientFinishedAuth := false
 	authenticationAccepted := false
+	// The authentication helpers read part of the startup stream themselves.
+	// A server ErrorResponse has the same retry rules as one read below.
+	// Keep local failures (including wrapped provider errors) terminal.
+	authFailure := func(msg string, err error) (*PgConn, error) {
+		pgConn.conn.Close()
+		if _, serverError := err.(*PgError); !serverError && !authenticationAccepted {
+			phase = "authentication"
+		}
+		return nil, newPerDialConnectError(msg, err)
+	}
 	channelBound := false
 	channelBindingFail := func() (*PgConn, error) {
 		pgConn.conn.Close()
@@ -584,7 +594,6 @@ func connectAttempt(ctx context.Context, config *connectionRuntime, connectConfi
 			}
 			clientFinishedAuth = true
 		case *pgproto3.AuthenticationSASL:
-			phase = "authentication"
 			// Check if OAUTHBEARER is supported
 			serverSupportsOAuthBearer := slices.Contains(msg.AuthMechanisms, "OAUTHBEARER")
 
@@ -603,29 +612,18 @@ func connectAttempt(ctx context.Context, config *connectionRuntime, connectConfi
 				channelBound, err = pgConn.scramAuth(msg.AuthMechanisms)
 			}
 			if err != nil {
-				pgConn.conn.Close()
-				return nil, newPerDialConnectError("failed SASL auth", err)
+				return authFailure("failed SASL auth", err)
 			}
 			clientFinishedAuth = true
-			phase = "startup"
-			if authenticationAccepted {
-				phase = "authenticated"
-			}
 		case *pgproto3.AuthenticationGSS:
-			phase = "authentication"
 			if err := requireAuthPolicy.check(authMethodGSS); err != nil {
 				return requireAuthFail(err)
 			}
 			err = pgConn.gssAuth()
 			if err != nil {
-				pgConn.conn.Close()
-				return nil, newPerDialConnectError("failed GSS auth", err)
+				return authFailure("failed GSS auth", err)
 			}
 			clientFinishedAuth = true
-			phase = "startup"
-			if authenticationAccepted {
-				phase = "authenticated"
-			}
 		case *pgproto3.ReadyForQuery:
 			// Preserve terminal sslcertmode failures even for malformed startup
 			// sequences that omit AuthenticationOk.
