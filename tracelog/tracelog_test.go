@@ -183,43 +183,76 @@ func TestLogQuery(t *testing.T) {
 func TestLogQueryCustomSuccessLogLevel(t *testing.T) {
 	t.Parallel()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
-	defer cancel()
+	for _, tt := range []struct {
+		name                 string
+		logLevel             tracelog.LogLevel
+		querySuccessLogLevel tracelog.LogLevel
+		wantLevel            tracelog.LogLevel // 0 means a successful query is not logged
+	}{
+		{name: "unset defaults to info", logLevel: tracelog.LogLevelTrace, wantLevel: tracelog.LogLevelInfo},
+		{name: "debug", logLevel: tracelog.LogLevelTrace, querySuccessLogLevel: tracelog.LogLevelDebug, wantLevel: tracelog.LogLevelDebug},
+		{name: "debug filtered out by LogLevel info", logLevel: tracelog.LogLevelInfo, querySuccessLogLevel: tracelog.LogLevelDebug},
+		{name: "none disables", logLevel: tracelog.LogLevelTrace, querySuccessLogLevel: tracelog.LogLevelNone},
+		{name: "invalid negative disables", logLevel: tracelog.LogLevelTrace, querySuccessLogLevel: tracelog.LogLevel(-1)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 
-	logger := &testLogger{}
-	tracer := &tracelog.TraceLog{
-		Logger:               logger,
-		LogLevel:             tracelog.LogLevelTrace,
-		QuerySuccessLogLevel: tracelog.LogLevelDebug,
+			ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+			defer cancel()
+
+			logger := &testLogger{}
+			tracer := &tracelog.TraceLog{
+				Logger:               logger,
+				LogLevel:             tt.logLevel,
+				QuerySuccessLogLevel: tt.querySuccessLogLevel,
+			}
+
+			ctr := defaultConnTestRunner
+			ctr.CreateConfig = func(ctx context.Context, t testing.TB) *pgx.ConnConfig {
+				config := defaultConnTestRunner.CreateConfig(ctx, t)
+				config.Tracer = tracer
+				return config
+			}
+
+			requireSuccessLogs := func(t testing.TB, msg string) {
+				logs := logger.FilterByMsg(msg)
+				if tt.wantLevel == 0 {
+					require.Empty(t, logs)
+					return
+				}
+				require.Len(t, logs, 1)
+				require.Equal(t, tt.wantLevel, logs[0].lvl)
+			}
+
+			pgxtest.RunWithQueryExecModes(ctx, t, ctr, nil, func(ctx context.Context, t testing.TB, conn *pgx.Conn) {
+				logger.Clear() // Clear any logs written when establishing connection
+
+				_, err := conn.Exec(ctx, `select $1::text`, "testing")
+				require.NoError(t, err)
+				requireSuccessLogs(t, "Query")
+
+				// Queries in a batch are logged at the same level.
+				logger.Clear()
+
+				batch := &pgx.Batch{}
+				batch.Queue(`select $1::text`, "testing")
+				err = conn.SendBatch(ctx, batch).Close()
+				require.NoError(t, err)
+				requireSuccessLogs(t, "BatchQuery")
+
+				// Errors are unaffected by QuerySuccessLogLevel.
+				logger.Clear()
+
+				_, err = conn.Exec(ctx, `foo`, "testing")
+				require.Error(t, err)
+
+				logs := logger.FilterByMsg("Query")
+				require.Len(t, logs, 1)
+				require.Equal(t, tracelog.LogLevelError, logs[0].lvl)
+			})
+		})
 	}
-
-	ctr := defaultConnTestRunner
-	ctr.CreateConfig = func(ctx context.Context, t testing.TB) *pgx.ConnConfig {
-		config := defaultConnTestRunner.CreateConfig(ctx, t)
-		config.Tracer = tracer
-		return config
-	}
-
-	pgxtest.RunWithQueryExecModes(ctx, t, ctr, nil, func(ctx context.Context, t testing.TB, conn *pgx.Conn) {
-		logger.Clear() // Clear any logs written when establishing connection
-
-		_, err := conn.Exec(ctx, `select $1::text`, "testing")
-		require.NoError(t, err)
-
-		logs := logger.FilterByMsg("Query")
-		require.Len(t, logs, 1)
-		require.Equal(t, tracelog.LogLevelDebug, logs[0].lvl)
-
-		// Errors are unaffected by QuerySuccessLogLevel.
-		logger.Clear()
-
-		_, err = conn.Exec(ctx, `foo`, "testing")
-		require.Error(t, err)
-
-		logs = logger.FilterByMsg("Query")
-		require.Len(t, logs, 1)
-		require.Equal(t, tracelog.LogLevelError, logs[0].lvl)
-	})
 }
 
 // https://github.com/jackc/pgx/issues/1365

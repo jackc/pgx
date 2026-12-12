@@ -133,24 +133,34 @@ func DefaultTraceLogConfig() *TraceLogConfig {
 
 // TraceLog implements pgx.QueryTracer, pgx.BatchTracer, pgx.ConnectTracer, pgx.CopyFromTracer, pgxpool.AcquireTracer,
 // and pgxpool.ReleaseTracer. Logger and LogLevel are required. Config will be automatically initialized on the
-// first use if nil.
+// first use if nil. QuerySuccessLogLevel optionally changes the level at which successful queries are logged.
 type TraceLog struct {
 	Logger   Logger
 	LogLevel LogLevel
 
-	// QuerySuccessLogLevel is the level at which a successfully completed Query is logged. Defaults to
-	// LogLevelInfo if unset (the zero value).
+	// QuerySuccessLogLevel is the level at which a successfully completed query is logged: both the "Query" message
+	// and the "BatchQuery" message logged for each query in a batch. Defaults to LogLevelInfo if unset (the zero
+	// value). LogLevelNone disables logging of successful queries. As with any other message, the query is logged
+	// only if LogLevel is at least QuerySuccessLogLevel. Failed queries are always logged at LogLevelError, and the
+	// levels of all other messages are unaffected.
 	QuerySuccessLogLevel LogLevel
 
 	Config           *TraceLogConfig
 	ensureConfigOnce sync.Once
 }
 
-func (tl *TraceLog) querySuccessLogLevel() LogLevel {
-	if tl.QuerySuccessLogLevel == 0 {
-		return LogLevelInfo
+// querySuccessLogLevel returns the level at which a successful query should be logged and whether it should be
+// logged at all.
+func (tl *TraceLog) querySuccessLogLevel() (LogLevel, bool) {
+	lvl := tl.QuerySuccessLogLevel
+	if lvl == 0 {
+		lvl = LogLevelInfo
 	}
-	return tl.QuerySuccessLogLevel
+	// LogLevelNone, or an invalid level below it, means do not log. shouldLog alone would admit it.
+	if lvl <= LogLevelNone {
+		return 0, false
+	}
+	return lvl, tl.shouldLog(lvl)
 }
 
 // ensureConfig initializes the Config field with default values if it is nil.
@@ -204,8 +214,7 @@ func (tl *TraceLog) TraceQueryEnd(ctx context.Context, conn *pgx.Conn, data pgx.
 		return
 	}
 
-	lvl := tl.querySuccessLogLevel()
-	if tl.shouldLog(lvl) {
+	if lvl, ok := tl.querySuccessLogLevel(); ok {
 		tl.log(ctx, conn, lvl, "Query", map[string]any{"sql": queryData.sql, "args": logQueryArgs(queryData.args), tl.Config.TimeKey: interval, "commandTag": data.CommandTag.String()})
 	}
 }
@@ -237,8 +246,8 @@ func (tl *TraceLog) TraceBatchQuery(ctx context.Context, conn *pgx.Conn, data pg
 		return
 	}
 
-	if tl.shouldLog(LogLevelInfo) {
-		tl.log(ctx, conn, LogLevelInfo, "BatchQuery", map[string]any{"sql": data.SQL, "args": logQueryArgs(data.Args), tl.Config.TimeKey: interval, "commandTag": data.CommandTag.String()})
+	if lvl, ok := tl.querySuccessLogLevel(); ok {
+		tl.log(ctx, conn, lvl, "BatchQuery", map[string]any{"sql": data.SQL, "args": logQueryArgs(data.Args), tl.Config.TimeKey: interval, "commandTag": data.CommandTag.String()})
 	}
 }
 
