@@ -90,14 +90,19 @@ func resolveConnectSettings(connString string, opts ConnectOptions2) (*connectSe
 		return nil, err
 	}
 	defaults, env := defaultSettings(), parseEnvSettings()
-	// The legacy parser ignores empty environment values. An explicit empty
-	// sslmode must fail validation even when it comes from the environment.
-	if mode, ok := os.LookupEnv("PGSSLMODE"); ok {
-		env["sslmode"] = mode
-	}
-	for k, v := range map[string]string{"PGHOSTADDR": "hostaddr", "PGLOADBALANCEHOSTS": "load_balance_hosts", "PGCLIENTENCODING": "client_encoding", "PGSSLMINPROTOCOLVERSION": "ssl_min_protocol_version", "PGSSLMAXPROTOCOLVERSION": "ssl_max_protocol_version", "PGGSSENCMODE": "gssencmode", "PGSSLCOMPRESSION": "sslcompression"} {
-		if s := os.Getenv(k); s != "" {
-			env[v] = s
+	// Preserve empty values until after precedence is resolved. Each setting
+	// has its own rules for whether an explicit empty value is valid.
+	for name, key := range map[string]string{
+		"PGHOSTADDR":              "hostaddr",
+		"PGLOADBALANCEHOSTS":      "load_balance_hosts",
+		"PGCLIENTENCODING":        "client_encoding",
+		"PGSSLMINPROTOCOLVERSION": "ssl_min_protocol_version",
+		"PGSSLMAXPROTOCOLVERSION": "ssl_max_protocol_version",
+		"PGGSSENCMODE":            "gssencmode",
+		"PGSSLCOMPRESSION":        "sslcompression",
+	} {
+		if value, present := os.LookupEnv(name); present {
+			env[key] = value
 		}
 	}
 	for _, k := range unsupportedConnect2Keys {
@@ -127,6 +132,12 @@ func resolveConnectSettings(connString string, opts ConnectOptions2) (*connectSe
 		return nil, err
 	}
 	v := mergeSettings(defaults, inputs)
+	// Empty file names select the default locations.
+	for _, key := range []string{"passfile", "sslrootcert", "sslcert", "sslkey"} {
+		if v[key] == "" {
+			v[key] = defaults[key]
+		}
+	}
 	if v["user"] == "" {
 		v["user"] = osUserSettings()["user"]
 	}
@@ -139,7 +150,11 @@ func resolveConnectSettings(connString string, opts ConnectOptions2) (*connectSe
 	if v["application_name"] == "" {
 		v["application_name"] = v["fallback_application_name"]
 	}
-	for k, d := range map[string]string{"sslmode": "prefer", "sslcertmode": "allow", "sslnegotiation": "postgres", "sslsni": "1", "channel_binding": "prefer", "load_balance_hosts": "disable", "target_session_attrs": "any", "min_protocol_version": "3.0"} {
+	for k, d := range map[string]string{
+		"sslmode": "prefer", "sslcertmode": "allow", "sslnegotiation": "postgres", "sslsni": "1",
+		"channel_binding": "prefer", "load_balance_hosts": "disable", "target_session_attrs": "any",
+		"min_protocol_version": "3.0",
+	} {
 		if _, present := v[k]; !present {
 			v[k] = d
 		}
@@ -160,7 +175,12 @@ func resolveConnectSettings(connString string, opts ConnectOptions2) (*connectSe
 		v["sslmode"] = "verify-full"
 	}
 	for k, valid := range map[string][]string{
-		"sslmode": {"disable", "allow", "prefer", "require", "verify-ca", "verify-full"}, "sslnegotiation": {"postgres", "direct"}, "sslsni": {"0", "1"}, "channel_binding": {"disable", "prefer", "require"}, "target_session_attrs": {"any", "read-write", "read-only", "primary", "standby", "prefer-standby"}, "load_balance_hosts": {"disable", "random"},
+		"sslmode":              {"disable", "allow", "prefer", "require", "verify-ca", "verify-full"},
+		"sslnegotiation":       {"postgres", "direct"},
+		"sslsni":               {"", "0", "1"},
+		"channel_binding":      {"disable", "prefer", "require"},
+		"target_session_attrs": {"any", "read-write", "read-only", "primary", "standby", "prefer-standby"},
+		"load_balance_hosts":   {"disable", "random"},
 	} {
 		if !slices.Contains(valid, v[k]) {
 			return nil, fmt.Errorf("invalid %s", k)
@@ -172,11 +192,18 @@ func resolveConnectSettings(connString string, opts ConnectOptions2) (*connectSe
 	if _, err = parseRequireAuth(v["require_auth"]); err != nil {
 		return nil, err
 	}
+	// The shared legacy parser treats "" as protocol 3.0. Connect2 only
+	// defaults omitted protocol versions.
+	for _, key := range []string{"min_protocol_version", "max_protocol_version"} {
+		if value, present := v[key]; present && value == "" {
+			return nil, fmt.Errorf("invalid %s", key)
+		}
+	}
 	min, err := parseProtocolVersion(v["min_protocol_version"])
 	if err != nil {
 		return nil, err
 	}
-	if v["max_protocol_version"] == "" {
+	if _, present := v["max_protocol_version"]; !present {
 		v["max_protocol_version"] = "3.0"
 		if min > pgproto3.ProtocolVersion30 {
 			v["max_protocol_version"] = "latest"

@@ -14,6 +14,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -106,6 +107,22 @@ func TestConnect2VerificationRoots(t *testing.T) {
 			require.Equal(t, "unix", c.ConnectionInfo().Network)
 		})
 	}
+
+	// An empty path restores the default root file even when the environment
+	// selects another file.
+	root := filepath.Join(dir, ".postgresql", "root.crt")
+	if runtime.GOOS == "windows" {
+		root = filepath.Join(dir, "postgresql", "root.crt")
+	}
+	require.NoError(t, os.MkdirAll(filepath.Dir(root), 0o700))
+	certPEM, _, cert := connect2Certificate(t, "db.example")
+	require.NoError(t, os.WriteFile(root, certPEM, 0o600))
+	t.Setenv("PGSSLROOTCERT", "/missing")
+	settings, err := resolveConnectSettings("host=db.example sslmode=verify-full sslrootcert=''", ConnectOptions2{})
+	require.NoError(t, err)
+	config, err := settings.tlsConfig(t.Context(), ConnectionInfo{Host: "db.example"})
+	require.NoError(t, err)
+	require.NoError(t, config.VerifyConnection(tls.ConnectionState{PeerCertificates: []*x509.Certificate{cert}}))
 }
 
 func TestConnect2TLSConfigFailureStopsFallback(t *testing.T) {

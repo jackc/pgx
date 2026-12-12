@@ -89,8 +89,15 @@ disable the corresponding caches.
 ### Refresh and ownership
 
 Each physical connection resolves string > service > environment > defaults,
-then normalizes once for that operation. A pool checkout or database/sql reuse
-keeps the existing session. Replacement connections resolve environment/service
+then normalizes once for that operation. An explicitly empty value can override
+a lower-priority value. For example, `sslmode=''`, an empty `PGSSLMODE`, and
+an empty `sslmode` in a service file all fail validation if selected.
+The same applies to `channel_binding`, `target_session_attrs`, and the minimum
+and maximum PostgreSQL protocol versions. Empty port positions select the
+default port and an empty database name defaults to the user.
+
+A pool checkout or database/sql reuse keeps the existing session.
+Replacement connections resolve environment/service
 settings, password files, TLS files, and DNS again. DNS is invoked when each host
 is reached, including the relaxed preference pass; OS/custom resolver caching
 remains the resolver's responsibility. Password-file matches are captured for

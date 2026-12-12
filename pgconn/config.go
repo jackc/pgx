@@ -379,6 +379,8 @@ func ParseConfig(connString string) (*Config, error) {
 func ParseConfigWithOptions(connString string, options ParseConfigOptions) (*Config, error) {
 	defaultSettings := defaultSettings()
 	envSettings := parseEnvSettings()
+	// Legacy parsing ignores empty environment settings except sslcertmode.
+	maps.DeleteFunc(envSettings, func(k, v string) bool { return v == "" && k != "sslcertmode" })
 
 	connStringSettings, err := parseConnectionString(connString, options.ConnStringAllowedKeys)
 	if err != nil {
@@ -777,9 +779,7 @@ func parseEnvSettings() map[string]string {
 	}
 
 	for envname, realname := range nameMap {
-		value, present := os.LookupEnv(envname)
-		// Preserve an explicitly empty sslcertmode so it is rejected, like libpq.
-		if value != "" || (present && realname == "sslcertmode") {
+		if value, present := os.LookupEnv(envname); present {
 			settings[realname] = value
 		}
 	}
