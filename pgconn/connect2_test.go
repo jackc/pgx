@@ -254,6 +254,29 @@ func TestConnect2FreshInputsAndCredentials(t *testing.T) {
 	}
 }
 
+func TestConnect2PasswordFileSocketNames(t *testing.T) {
+	connect2TestEnv(t)
+	passfile := filepath.Join(t.TempDir(), "pgpass")
+	const entries = "localhost:5432:alice:alice:local\n" +
+		"/custom:5432:alice:alice:custom\n" +
+		"@abstract:5432:alice:alice:abstract\n" +
+		"192.0.2.1:5432:alice:alice:ip\n"
+	require.NoError(t, os.WriteFile(passfile, []byte(entries), 0o600))
+	t.Setenv("PGPASSFILE", passfile)
+
+	s, err := resolveConnectSettings("user=alice host=/custom,@abstract,/other,,"+defaultHost(), ConnectOptions2{})
+	require.NoError(t, err)
+	var passwords []string
+	for _, h := range s.hosts {
+		passwords = append(passwords, h.password)
+	}
+	require.Equal(t, []string{"custom", "abstract", "", "local", "local"}, passwords)
+
+	s, err = resolveConnectSettings("user=alice hostaddr=192.0.2.1", ConnectOptions2{})
+	require.NoError(t, err)
+	require.Equal(t, "ip", s.hosts[0].password)
+}
+
 func TestConnect2InputValidationBeforeIO(t *testing.T) {
 	connect2TestEnv(t)
 	for _, input := range []string{"service=missing search_path=secret", "host=a hostaddr=192.0.2.1,192.0.2.2", "hostaddr=not-an-ip", "sslmode=invalid", "sslnegotiation=invalid", "sslnegotiation=direct sslmode=prefer", "sslrootcert=system sslmode=require", "keepalives=1", "statement_cache_capacity=-1"} {

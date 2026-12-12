@@ -94,7 +94,9 @@ settings, password files, TLS files, and DNS again. DNS is invoked when each hos
 is reached, including the relaxed preference pass; OS/custom resolver caching
 remains the resolver's responsibility. Password-file matches are captured for
 all hosts at operation start; a password provider runs once per reached host
-position and overrides both the string and password file.
+position and overrides both the string and password file. For password-file
+matching, the default Unix socket directory uses `localhost`. Other socket
+directories and abstract socket names match their literal host names.
 
 Adapters copy slices and pointer-valued settings at construction. A provider is
 a captured function, not frozen provider output: its closure and supplied services
