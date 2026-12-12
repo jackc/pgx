@@ -10,17 +10,20 @@ import (
 )
 
 // Options supplies pool lifecycle policy separately from connection inputs.
-// Nil pointers use defaults; explicit zero lifetime disables expiration. Pool
-// sizing is supplied here, not as pool_* connection-string parameters.
+// Nil pointers use defaults. Supply pool sizing here instead of using pool_*
+// connection-string parameters.
 type Options struct {
 	Connection pgx.ConnectOptions2
 	// MaxConns defaults to the greater of 4 or runtime.NumCPU() when zero.
-	MaxConns              int32
-	MinConns              int32
-	MinIdleConns          int32
+	MaxConns     int32
+	MinConns     int32
+	MinIdleConns int32
+	// MaxConnLifetime defaults to one hour. Zero disables age-based expiration.
 	MaxConnLifetime       *time.Duration
 	MaxConnLifetimeJitter time.Duration
-	MaxConnIdleTime       *time.Duration
+	// MaxConnIdleTime defaults to 30 minutes. With zero, each health check
+	// can close any idle connection while the pool is above MinConns.
+	MaxConnIdleTime *time.Duration
 	// HealthCheckPeriod defaults to one minute when zero.
 	HealthCheckPeriod time.Duration
 	PingTimeout       time.Duration

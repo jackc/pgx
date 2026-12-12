@@ -19,6 +19,8 @@ All options are values. Nil callbacks request defaults. Pointer execution and
 pool settings distinguish defaults from explicit zero. Pool `MaxConns` and
 `HealthCheckPeriod` are value fields with zero selecting their defaults (the greater
 of 4 or `runtime.NumCPU()`, and one minute respectively); negative values are rejected.
+A zero `MaxConnLifetime` disables age-based expiration. A zero `MaxConnIdleTime`
+lets the next health check close idle connections down to `MinConns`.
 Nil versus empty `ConnStringAllowedKeys` means unrestricted versus reject all string keys.
 The allow-list only restricts the original string, including aliases and repeated
 keys. Environment and service configuration are trusted inputs. Known unsupported

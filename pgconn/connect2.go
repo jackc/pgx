@@ -43,8 +43,16 @@ type ConnectionError struct {
 }
 
 func (e *ConnectionError) Error() string {
-	return fmt.Sprintf("connect %s %s (%s): %v", e.Info.Address, e.Info.Host, e.Phase, e.Err)
+	var destination string
+	if e.Info.Address != "" {
+		destination += " " + e.Info.Address
+	}
+	if e.Info.Host != "" {
+		destination += " " + e.Info.Host
+	}
+	return fmt.Sprintf("connect%s (%s): %v", destination, e.Phase, e.Err)
 }
+
 func (e *ConnectionError) Unwrap() error { return e.Err }
 
 // ErrAbortConnect, wrapped or joined with an application error, stops host
