@@ -226,10 +226,112 @@ func TestLoadTypesLoadsArrayDelimiter(t *testing.T) {
 	})
 }
 
-func TestNormalizeLoadTypeName(t *testing.T) {
-	t.Parallel()
+func TestLoadTypesExactAndFoldedNames(t *testing.T) {
+	skipCockroachDB(t, "Server does not support enum types")
 
-	require.Equal(t, "color", normalizeLoadTypeName("COLOR"))
-	require.Equal(t, "public.color", normalizeLoadTypeName("PUBLIC.COLOR"))
-	require.Equal(t, `"COLOR"`, normalizeLoadTypeName(`"COLOR"`))
+	defaultConnTestRunner.RunTest(context.Background(), t, func(ctx context.Context, t testing.TB, conn *pgx.Conn) {
+		_, err := conn.Exec(ctx, `
+drop type if exists color cascade;
+drop type if exists "Color" cascade;`)
+		require.NoError(t, err)
+
+		var encoding string
+		err = conn.QueryRow(ctx, "select pg_encoding_to_char(encoding) from pg_database where datname = current_database()").Scan(&encoding)
+		require.NoError(t, err)
+		utf8Database := encoding == "UTF8"
+
+		if utf8Database {
+			_, err = conn.Exec(ctx, `drop type if exists "Äbc" cascade`)
+			require.NoError(t, err)
+		}
+
+		_, err = conn.Exec(ctx, `
+create type COLOR as enum ('lower');
+create type "Color" as enum ('exact');`)
+		require.NoError(t, err)
+		defer conn.Exec(ctx, `
+drop type if exists color cascade;
+drop type if exists "Color" cascade;`)
+
+		if utf8Database {
+			_, err = conn.Exec(ctx, `create type ÄBC as enum ('utf8')`)
+			require.NoError(t, err)
+			defer conn.Exec(ctx, `drop type if exists "Äbc" cascade`)
+		}
+
+		oidForName := func(name string) uint32 {
+			t.Helper()
+			var oid uint32
+			err = conn.QueryRow(ctx, `
+select pg_type.oid
+from pg_type
+join pg_namespace on pg_namespace.oid = pg_type.typnamespace
+where pg_type.typname = $1 and pg_namespace.nspname = current_schema()`, name).Scan(&oid)
+			require.NoError(t, err)
+			return oid
+		}
+
+		colorOID := oidForName("color")
+		exactColorOID := oidForName("Color")
+		colorArrayOID := oidForName("_color")
+
+		containsOID := func(types []*pgtype.Type, oid uint32) bool {
+			for _, typ := range types {
+				if typ.OID == oid {
+					return true
+				}
+			}
+			return false
+		}
+
+		loadMany := func(typeNames ...string) []*pgtype.Type {
+			t.Helper()
+			types, err := conn.LoadTypes(ctx, typeNames)
+			require.NoError(t, err)
+			return types
+		}
+
+		load := func(typeName string) []*pgtype.Type {
+			t.Helper()
+			return loadMany(typeName)
+		}
+
+		types := load("Color")
+		require.True(t, containsOID(types, exactColorOID), "exact Color lookup must return the exact catalog OID")
+		require.False(t, containsOID(types, colorOID), "exact Color lookup must not fall back to color")
+
+		types = load("COLOR")
+		require.True(t, containsOID(types, colorOID), "unquoted COLOR lookup must fold to color")
+		require.False(t, containsOID(types, exactColorOID), "unquoted COLOR lookup must not return exact Color")
+
+		types = loadMany("Color", "COLOR")
+		require.True(t, containsOID(types, exactColorOID), "a mixed lookup must keep exact Color")
+		require.True(t, containsOID(types, colorOID), "a mixed lookup must still fold COLOR to color")
+
+		types = load("_COLOR")
+		require.True(t, containsOID(types, colorArrayOID), "unquoted _COLOR lookup must fold to the color array")
+		require.True(t, containsOID(types, colorOID), "loading the color array must also load its enum element type")
+
+		types = load("PUBLIC.COLOR")
+		require.True(t, containsOID(types, colorOID), "schema-qualified PUBLIC.COLOR lookup must fold to public.color")
+		require.False(t, containsOID(types, exactColorOID), "schema-qualified PUBLIC.COLOR lookup must not return exact Color")
+
+		types = load(`"Color"`)
+		require.True(t, containsOID(types, exactColorOID), "quoted Color lookup must return the exact catalog OID")
+		require.False(t, containsOID(types, colorOID), "quoted Color lookup must not fall back to color")
+
+		types = load(`public."Color"`)
+		require.True(t, containsOID(types, exactColorOID), "schema-qualified quoted Color lookup must return the exact catalog OID")
+		require.False(t, containsOID(types, colorOID), "schema-qualified quoted Color lookup must not fall back to color")
+
+		if utf8Database {
+			utf8OID := oidForName("Äbc")
+
+			types = load("Äbc")
+			require.True(t, containsOID(types, utf8OID), "exact UTF-8 catalog name must match")
+
+			types = load("ÄBC")
+			require.True(t, containsOID(types, utf8OID), "ASCII letters in an unquoted UTF-8 name must fold without changing non-ASCII characters")
+		}
+	})
 }

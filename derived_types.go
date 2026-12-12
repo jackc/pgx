@@ -14,38 +14,72 @@ import (
 buildLoadDerivedTypesSQL generates the correct query for retrieving type information.
 
 	pgVersion: the major version of the PostgreSQL server
-	typeNames: the names of the types to load. If nil, load all types.
 */
-func buildLoadDerivedTypesSQL(pgVersion int64, typeNames []string) string {
+func buildLoadDerivedTypesSQL(pgVersion int64) string {
 	supportsMultirange := (pgVersion >= 14)
-	var typeNamesClause string
-
-	if typeNames == nil {
-		// This should not occur; this will not return any types
-		typeNamesClause = "= ''"
-	} else {
-		typeNamesClause = "= ANY($1::text[])"
-	}
 	parts := make([]string, 0, 10)
 
 	// Each of the type names provided might be found in pg_class or pg_type.
-	// Additionally, it may or may not include a schema portion.
+	// Exact catalog names are matched before folded fallback names for the same input.
 	parts = append(parts, `
 WITH RECURSIVE
+input_names(exact_schema, exact_type, folded_schema, folded_type) AS (
+    SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::text[])
+),
+resolved_input_names(schema_name, type_name) AS (
+    SELECT CASE WHEN exact_match.has_exact THEN i.exact_schema ELSE i.folded_schema END,
+           CASE WHEN exact_match.has_exact THEN i.exact_type ELSE i.folded_type END
+    FROM input_names i
+    CROSS JOIN LATERAL (
+        SELECT (
+            EXISTS (
+                SELECT 1
+                FROM pg_catalog.pg_class
+                WHERE i.exact_schema = ''
+                  AND pg_catalog.pg_table_is_visible(pg_class.oid)
+                  AND pg_class.relname = i.exact_type
+            )
+            OR EXISTS (
+                SELECT 1
+                FROM pg_catalog.pg_class
+                JOIN pg_catalog.pg_namespace n ON n.oid = pg_class.relnamespace
+                WHERE i.exact_schema <> ''
+                  AND n.nspname = i.exact_schema
+                  AND pg_class.relname = i.exact_type
+            )
+            OR EXISTS (
+                SELECT 1
+                FROM pg_catalog.pg_type
+                WHERE i.exact_schema = ''
+                  AND pg_type.typname = i.exact_type
+            )
+            OR EXISTS (
+                SELECT 1
+                FROM pg_catalog.pg_type
+                JOIN pg_catalog.pg_namespace n ON n.oid = pg_type.typnamespace
+                WHERE i.exact_schema <> ''
+                  AND n.nspname = i.exact_schema
+                  AND pg_type.typname = i.exact_type
+            )
+        ) AS has_exact
+    ) exact_match
+),
 -- find the OIDs in pg_class which match one of the provided type names
 selected_classes(oid,reltype) AS (
     -- this query uses the namespace search path, so will match type names without a schema prefix
     SELECT pg_class.oid, pg_class.reltype
-    FROM pg_catalog.pg_class
-        LEFT JOIN pg_catalog.pg_namespace n ON n.oid = pg_class.relnamespace
-    WHERE pg_catalog.pg_table_is_visible(pg_class.oid)
-      AND relname `, typeNamesClause, `
+    FROM resolved_input_names i
+    JOIN pg_catalog.pg_class ON i.schema_name = ''
+      AND pg_catalog.pg_table_is_visible(pg_class.oid)
+      AND pg_class.relname = i.type_name
 UNION ALL
     -- this query will only match type names which include the schema prefix
     SELECT pg_class.oid, pg_class.reltype
-    FROM pg_class
-    INNER JOIN pg_namespace ON (pg_class.relnamespace = pg_namespace.oid)
-    WHERE nspname || '.' || relname `, typeNamesClause, `
+    FROM resolved_input_names i
+    JOIN pg_catalog.pg_namespace n ON n.nspname = i.schema_name
+    JOIN pg_catalog.pg_class ON pg_class.relnamespace = n.oid
+      AND pg_class.relname = i.type_name
+    WHERE i.schema_name <> ''
 ),
 selected_types(oid) AS (
     -- collect the OIDs from pg_types which correspond to the selected classes
@@ -54,10 +88,16 @@ selected_types(oid) AS (
 UNION ALL
     -- as well as any other type names which match our criteria
     SELECT pg_type.oid
-    FROM pg_type
-    LEFT OUTER JOIN pg_namespace ON (pg_type.typnamespace = pg_namespace.oid)
-    WHERE typname `, typeNamesClause, `
-        OR nspname || '.' || typname `, typeNamesClause, `
+    FROM resolved_input_names i
+    JOIN pg_catalog.pg_type ON i.schema_name = ''
+      AND pg_type.typname = i.type_name
+UNION ALL
+    SELECT pg_type.oid
+    FROM resolved_input_names i
+    JOIN pg_catalog.pg_namespace n ON n.nspname = i.schema_name
+    JOIN pg_catalog.pg_type ON pg_type.typnamespace = n.oid
+      AND pg_type.typname = i.type_name
+    WHERE i.schema_name <> ''
 ),
 -- this builds a parent/child mapping of objects, allowing us to know
 -- all the child (ie: dependent) types that a parent (type) requires
@@ -158,14 +198,76 @@ SELECT typname,
 	return strings.Join(parts, "")
 }
 
+type loadTypeNameParts struct {
+	exactSchema  string
+	exactType    string
+	foldedSchema string
+	foldedType   string
+}
 
-// normalizeLoadTypeName applies PostgreSQL's unquoted identifier folding to a
-// type name. Quoted identifiers are case-sensitive and are left unchanged.
-func normalizeLoadTypeName(typeName string) string {
-	if strings.Contains(typeName, `"`) {
-		return typeName
+func foldASCIIUpper(b byte) byte {
+	if b >= 'A' && b <= 'Z' {
+		return b + ('a' - 'A')
 	}
-	return strings.ToLower(typeName)
+	return b
+}
+
+// parseLoadTypeName splits a possibly schema-qualified type name and removes
+// SQL identifier quotes. Unquoted portions fold ASCII A-Z only, matching
+// PostgreSQL's identifier folding. Quoted portions are case-sensitive.
+func parseLoadTypeName(typeName string) loadTypeNameParts {
+	var exactParts []string
+	var foldedParts []string
+	var exact strings.Builder
+	var folded strings.Builder
+	inQuotes := false
+
+	finishPart := func() {
+		exactParts = append(exactParts, exact.String())
+		foldedParts = append(foldedParts, folded.String())
+		exact.Reset()
+		folded.Reset()
+	}
+
+	for i := 0; i < len(typeName); i++ {
+		c := typeName[i]
+		if c == '"' {
+			if inQuotes && i+1 < len(typeName) && typeName[i+1] == '"' {
+				exact.WriteByte('"')
+				folded.WriteByte('"')
+				i++
+				continue
+			}
+			inQuotes = !inQuotes
+			continue
+		}
+		if c == '.' && !inQuotes {
+			finishPart()
+			continue
+		}
+
+		exact.WriteByte(c)
+		if inQuotes {
+			folded.WriteByte(c)
+		} else {
+			folded.WriteByte(foldASCIIUpper(c))
+		}
+	}
+	finishPart()
+
+	if len(exactParts) == 2 {
+		return loadTypeNameParts{
+			exactSchema:  exactParts[0],
+			exactType:    exactParts[1],
+			foldedSchema: foldedParts[0],
+			foldedType:   foldedParts[1],
+		}
+	}
+
+	return loadTypeNameParts{
+		exactType:  strings.Join(exactParts, "."),
+		foldedType: strings.Join(foldedParts, "."),
+	}
 }
 
 type derivedTypeInfo struct {
@@ -192,16 +294,23 @@ func (c *Conn) LoadTypes(ctx context.Context, typeNames []string) ([]*pgtype.Typ
 		return nil, fmt.Errorf("No type names were supplied.")
 	}
 
-	typeNames = append([]string(nil), typeNames...)
+	exactSchemas := make([]string, len(typeNames))
+	exactTypes := make([]string, len(typeNames))
+	foldedSchemas := make([]string, len(typeNames))
+	foldedTypes := make([]string, len(typeNames))
 	for i, typeName := range typeNames {
-		typeNames[i] = normalizeLoadTypeName(typeName)
+		parts := parseLoadTypeName(typeName)
+		exactSchemas[i] = parts.exactSchema
+		exactTypes[i] = parts.exactType
+		foldedSchemas[i] = parts.foldedSchema
+		foldedTypes[i] = parts.foldedType
 	}
 
 	// Disregard server version errors. This will result in
 	// the SQL not support recent structures such as multirange
 	serverVersion, _ := serverVersion(c)
-	sql := buildLoadDerivedTypesSQL(serverVersion, typeNames)
-	rows, err := c.Query(ctx, sql, QueryResultFormats{TextFormatCode}, typeNames)
+	sql := buildLoadDerivedTypesSQL(serverVersion)
+	rows, err := c.Query(ctx, sql, QueryResultFormats{TextFormatCode}, exactSchemas, exactTypes, foldedSchemas, foldedTypes)
 	if err != nil {
 		return nil, fmt.Errorf("While generating load types query: %w", err)
 	}
