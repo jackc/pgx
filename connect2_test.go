@@ -12,7 +12,9 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/internal/pgmock"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgproto3"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/stretchr/testify/require"
@@ -74,6 +76,62 @@ func TestConnect2Integration(t *testing.T) {
 	require.Same(t, c, tx.Conn())
 	require.NoError(t, tx.QueryRow(ctx, "select 4").Scan(&n))
 	require.NoError(t, tx.Rollback(ctx))
+}
+
+func mockConnect2Sessions(t *testing.T, payloads ...string) *pgmock.Connections {
+	t.Helper()
+	s := &pgmock.Connections{}
+	t.Cleanup(func() {
+		s.Close()
+		require.Empty(t, s.Errors)
+	})
+	for _, payload := range payloads {
+		s.Scripts = append(s.Scripts, pgmock.ConnectionScript{Run: func(c net.Conn) error {
+			steps := []pgmock.Step{
+				pgmock.ExpectAnyMessage(&pgproto3.StartupMessage{}),
+				pgmock.SendMessage(&pgproto3.AuthenticationOk{}),
+			}
+			if payload != "" {
+				steps = append(steps, pgmock.SendMessage(&pgproto3.NotificationResponse{Channel: "setup", Payload: payload}))
+			}
+			steps = append(steps, pgmock.SendMessage(&pgproto3.ReadyForQuery{TxStatus: 'I'}), pgmock.WaitForClose())
+			return (&pgmock.Script{Steps: steps}).Run(pgproto3.NewBackend(c, c))
+		}})
+	}
+	return s
+}
+
+func TestConnect2DiscardsRejectedNotifications(t *testing.T) {
+	for _, payload := range []string{"accepted", ""} {
+		t.Run("payload="+payload, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			s := mockConnect2Sessions(t, "rejected", payload)
+			c, err := pgx.Connect2(ctx, "host=192.0.2.1,192.0.2.2 user=test sslmode=disable", pgx.ConnectOptions2{
+				ConnectOptions2: pgconn.ConnectOptions2{
+					DialFunc: s.Dial,
+					ValidateConnect: func(_ context.Context, _ *pgconn.PgConn, info pgconn.ConnectionInfo) error {
+						if info.Host == "192.0.2.1" {
+							return errors.New("reject first session")
+						}
+						return nil
+					},
+				},
+			})
+			require.NoError(t, err)
+			defer c.Close(context.Background())
+			// Only read buffered notifications.
+			cancel()
+			if payload != "" {
+				n, err := c.WaitForNotification(ctx)
+				require.NoError(t, err)
+				require.Equal(t, payload, n.Payload)
+			}
+			n, err := c.WaitForNotification(ctx)
+			require.ErrorIs(t, err, context.Canceled)
+			require.Nil(t, n)
+		})
+	}
 }
 
 func TestConnect2CleanupAndSetupNotifications(t *testing.T) {

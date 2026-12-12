@@ -92,13 +92,27 @@ func Connect2(ctx context.Context, connString string, opts ConnectOptions2) (c *
 	// consume notifications before pgx starts buffering them. Keep the captured
 	// input options unchanged, and preserve an explicit application handler.
 	physicalOptions := opts.ConnectOptions2
+	var setupSource *pgconn.PgConn
 	if physicalOptions.OnNotification == nil {
-		physicalOptions.OnNotification = c.bufferNotifications
+		physicalOptions.OnNotification = func(src *pgconn.PgConn, n *pgconn.Notification) {
+			// Attempts run sequentially. Discard a rejected session's queue
+			// when the next session starts sending notifications.
+			if c.pgConn == nil && setupSource != src {
+				c.notifications = nil
+				setupSource = src
+			}
+			c.bufferNotifications(src, n)
+		}
 	}
 	low, err := pgconn.Connect2(ctx, connString, physicalOptions)
 	if err != nil {
 		return nil, err
 	}
+	// The selected session may have sent no notifications at all.
+	if setupSource != low {
+		c.notifications = nil
+	}
+	setupSource = nil
 	defer func() {
 		if err != nil {
 			low.Close(ctx)
