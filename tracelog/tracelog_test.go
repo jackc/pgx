@@ -295,16 +295,14 @@ func TestLogQueryArgsHandlesUTF8(t *testing.T) {
 
 		logger.Clear()
 
-		_, err = conn.Exec(ctx, `select $1::text`, s.String()+"000")
+		// The 64-byte limit falls inside the emoji, so the whole emoji is dropped rather than split.
+		_, err = conn.Exec(ctx, `select $1::text`, s.String()+strings.Repeat("0", 100))
 		require.NoError(t, err)
 
 		logs = logger.FilterByMsg("Query")
 		require.Len(t, logs, 1)
 		require.Equal(t, tracelog.LogLevelInfo, logs[0].lvl)
-		truncated := logs[0].data["args"].([]any)[0].(string)
-		require.Less(t, len(truncated), len(s.String()+"000"))
-		require.Contains(t, truncated, " (truncated ")
-		require.Contains(t, truncated, " bytes)")
+		require.Equal(t, strings.Repeat("0", 63)+" (truncated 104 bytes)", logs[0].data["args"].([]any)[0])
 	})
 }
 
@@ -674,48 +672,62 @@ func TestConcurrentUsage(t *testing.T) {
 	}
 }
 
-func TestLogQueryArgsMaxLength(t *testing.T) {
-	logger := &testLogger{}
-	tracer := &tracelog.TraceLog{
-		Logger:   logger,
-		LogLevel: tracelog.LogLevelTrace,
-		Config: &tracelog.TraceLogConfig{
-			MaxLogArgsLen: 8,
-		},
+func TestLogQueryArgsTruncation(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name   string
+		maxLen int
+		arg    any
+		want   any
+	}{
+		{name: "string at limit", maxLen: 8, arg: "abcdefgh", want: "abcdefgh"},
+		{name: "string barely over limit is logged whole", maxLen: 8, arg: "abcdefghij", want: "abcdefghij"},
+		{name: "long string", maxLen: 8, arg: strings.Repeat("a", 100), want: strings.Repeat("a", 8) + " (truncated 92 bytes)"},
+		{name: "string cut before multibyte character", maxLen: 8, arg: "aaaaaaa😊" + strings.Repeat("a", 100), want: "aaaaaaa (truncated 104 bytes)"},
+		{name: "invalid UTF-8", maxLen: 8, arg: strings.Repeat("\xff", 100), want: strings.Repeat("\xff", 8) + " (truncated 92 bytes)"},
+		{name: "default limit just over", arg: strings.Repeat("a", 70), want: strings.Repeat("a", 70)},
+		{name: "default limit keeps 64 bytes", arg: strings.Repeat("a", 200), want: strings.Repeat("a", 64) + " (truncated 136 bytes)"},
+		{name: "negative limit uses default", maxLen: -1, arg: strings.Repeat("a", 200), want: strings.Repeat("a", 64) + " (truncated 136 bytes)"},
+		{name: "bytes at limit", maxLen: 8, arg: bytes.Repeat([]byte("a"), 8), want: strings.Repeat("61", 8)},
+		{name: "bytes barely over limit are logged whole", maxLen: 8, arg: bytes.Repeat([]byte("a"), 10), want: strings.Repeat("61", 10)},
+		{name: "long bytes", maxLen: 8, arg: bytes.Repeat([]byte("a"), 100), want: strings.Repeat("61", 8) + " (truncated 92 bytes)"},
+		{name: "bytes at default limit", arg: bytes.Repeat([]byte("a"), 64), want: strings.Repeat("61", 64)},
+		{name: "other types unchanged", maxLen: 8, arg: 12345, want: 12345},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			logger := &testLogger{}
+			tracer := &tracelog.TraceLog{
+				Logger:   logger,
+				LogLevel: tracelog.LogLevelTrace,
+				Config:   &tracelog.TraceLogConfig{TimeKey: "time", MaxLogArgsLen: tt.maxLen},
+			}
+
+			ctx := tracer.TraceQueryStart(context.Background(), &pgx.Conn{}, pgx.TraceQueryStartData{SQL: "select $1", Args: []any{tt.arg}})
+			tracer.TraceQueryEnd(ctx, &pgx.Conn{}, pgx.TraceQueryEndData{Err: errors.New("test error")})
+
+			logs := logger.FilterByMsg("Query")
+			require.Len(t, logs, 1)
+			require.Equal(t, []any{tt.want}, logs[0].data["args"])
+		})
 	}
-
-	value := strings.Repeat("a", 100)
-	ctx := tracer.TraceQueryStart(context.Background(), &pgx.Conn{}, pgx.TraceQueryStartData{
-		SQL:  "select $1",
-		Args: []any{value, bytes.Repeat([]byte("a"), 100)},
-	})
-	tracer.TraceQueryEnd(ctx, &pgx.Conn{}, pgx.TraceQueryEndData{Err: errors.New("test error")})
-
-	logs := logger.FilterByMsg("Query")
-	require.Len(t, logs, 1)
-	args := logs[0].data["args"].([]any)
-	got := args[0].(string)
-	require.Equal(t, strings.Repeat("a", 8)+" (truncated 92 bytes)", got)
-	require.Equal(t, strings.Repeat("61", 8)+" (truncated 92 bytes)", args[1])
 }
 
-func TestLogQueryArgsDefaultDoesNotGrow(t *testing.T) {
+func TestLogQueryArgsDefaultConfig(t *testing.T) {
+	t.Parallel()
+
 	logger := &testLogger{}
 	tracer := &tracelog.TraceLog{
 		Logger:   logger,
 		LogLevel: tracelog.LogLevelTrace,
 	}
 
-	value := strings.Repeat("a", 65)
-	ctx := tracer.TraceQueryStart(context.Background(), &pgx.Conn{}, pgx.TraceQueryStartData{
-		SQL:  "select $1",
-		Args: []any{value},
-	})
-	tracer.TraceQueryEnd(ctx, &pgx.Conn{}, pgx.TraceQueryEndData{Err: errors.New("test error")})
+	batchQuery := pgx.TraceBatchQueryData{SQL: "select $1", Args: []any{strings.Repeat("a", 200)}}
+	tracer.TraceBatchQuery(context.Background(), &pgx.Conn{}, batchQuery)
 
-	logs := logger.FilterByMsg("Query")
+	logs := logger.FilterByMsg("BatchQuery")
 	require.Len(t, logs, 1)
-	got := logs[0].data["args"].([]any)[0].(string)
-	require.Less(t, len(got), len(value))
-	require.Contains(t, got, " (truncated ")
+	require.Equal(t, []any{strings.Repeat("a", 64) + " (truncated 136 bytes)"}, logs[0].data["args"])
 }

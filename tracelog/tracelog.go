@@ -103,15 +103,9 @@ func logQueryArgs(args []any, maxLen int) []any {
 	for _, a := range args {
 		switch v := a.(type) {
 		case []byte:
-			if len(v) <= maxLen {
-				a = hex.EncodeToString(v)
-			} else {
-				a = truncateBytes(v, maxLen)
-			}
+			a = truncateBytes(v, maxLen)
 		case string:
-			if len(v) > maxLen {
-				a = truncateString(v, maxLen)
-			}
+			a = truncateString(v, maxLen)
 		}
 		logArgs = append(logArgs, a)
 	}
@@ -119,56 +113,56 @@ func logQueryArgs(args []any, maxLen int) []any {
 	return logArgs
 }
 
-func truncationSuffix(truncatedBytes int) string {
-	return fmt.Sprintf(" (truncated %d bytes)", truncatedBytes)
+func truncationNote(omittedBytes int) string {
+	return fmt.Sprintf(" (truncated %d bytes)", omittedBytes)
 }
 
-func utf8PrefixLen(s string, maxLen int) int {
-	length := 0
-	for length < maxLen {
-		_, width := utf8.DecodeRuneInString(s[length:])
-		if length+width > maxLen {
+// truncateString returns the longest prefix of s that is at most maxLen bytes and ends on a UTF-8 character boundary,
+// followed by a note of how many bytes were omitted. s is returned whole if it fits in maxLen bytes or if truncating it
+// would not make it shorter.
+func truncateString(s string, maxLen int) string {
+	if len(s) <= maxLen {
+		return s
+	}
+
+	n := 0
+	for n < maxLen {
+		_, width := utf8.DecodeRuneInString(s[n:])
+		if n+width > maxLen {
 			break
 		}
-		length += width
+		n += width
 	}
-	return length
+
+	note := truncationNote(len(s) - n)
+	if n+len(note) >= len(s) {
+		return s
+	}
+	return s[:n] + note
 }
 
-func truncateString(s string, maxLen int) string {
-	length := utf8PrefixLen(s, maxLen)
-
-	for {
-		suffix := truncationSuffix(len(s) - length)
-		if length+len(suffix) < len(s) || length == 0 {
-			return s[:length] + suffix
-		}
-
-		length--
-		for length > 0 && !utf8.RuneStart(s[length]) {
-			length--
-		}
-	}
-}
-
+// truncateBytes returns the hex encoding of the first maxLen bytes of b, followed by a note of how many bytes were
+// omitted. All of b is encoded if it fits in maxLen bytes or if truncating it would not make the result shorter.
 func truncateBytes(b []byte, maxLen int) string {
-	length := maxLen
-
-	for {
-		suffix := truncationSuffix(len(b) - length)
-		if length*2+len(suffix) < len(b)*2 || length == 0 {
-			return hex.EncodeToString(b[:length]) + suffix
-		}
-
-		length--
+	if len(b) <= maxLen {
+		return hex.EncodeToString(b)
 	}
+
+	note := truncationNote(len(b) - maxLen)
+	if hex.EncodedLen(maxLen)+len(note) >= hex.EncodedLen(len(b)) {
+		return hex.EncodeToString(b)
+	}
+	return hex.EncodeToString(b[:maxLen]) + note
 }
 
 // TraceLogConfig holds the configuration for key names and query argument logging.
 type TraceLogConfig struct {
 	TimeKey string
-	// MaxLogArgsLen is the maximum number of bytes of a query argument included in logs before truncation.
-	// Non-positive values use the default.
+
+	// MaxLogArgsLen is how many bytes of a string or []byte query argument are logged. A longer argument is cut to at
+	// most this many bytes, on a UTF-8 character boundary for a string, and followed by a note of how many bytes were
+	// omitted. An argument is logged whole if cutting it would not make it shorter. []byte arguments are logged as hex,
+	// so MaxLogArgsLen bytes take twice as many characters. Zero or negative means the default of 64.
 	MaxLogArgsLen int
 }
 
