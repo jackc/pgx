@@ -55,12 +55,8 @@ func validateConnect2Keys(values map[string]string) error {
 }
 
 func resolveConnectSettings(connString string, opts ConnectOptions2) (*connectSettings, error) {
-	// Check every untrusted key before defaultSettings performs filesystem access.
-	allowed := opts.ConnStringAllowedKeys
-	if allowed == nil {
-		allowed = append(slices.Clone(connect2Keys), unsupportedConnect2Keys...)
-	}
-
+	// Check the caller's allow-list before defaultSettings accesses the filesystem.
+	// The keyword parser drops empty user values, so check them while parsing.
 	if opts.ConnStringAllowedKeys != nil && !strings.HasPrefix(connString, "postgres://") && !strings.HasPrefix(connString, "postgresql://") {
 		allowedSet := make(map[string]bool, len(opts.ConnStringAllowedKeys))
 		for _, k := range opts.ConnStringAllowedKeys {
@@ -80,7 +76,7 @@ func resolveConnectSettings(connString string, opts ConnectOptions2) (*connectSe
 			return nil, errors.New("invalid connection string syntax")
 		}
 	}
-	explicit, err := parseConnectionString(connString, allowed)
+	explicit, err := parseConnectionString(connString, opts.ConnStringAllowedKeys)
 	if err != nil {
 		// The new API never retains or formats the original credential-bearing
 		// string in an exported error. Parser details may quote malformed values.
