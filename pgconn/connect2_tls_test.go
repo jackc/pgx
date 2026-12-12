@@ -14,6 +14,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -69,6 +70,42 @@ func TestConnect2TLSValidationBeforeDial(t *testing.T) {
 	require.NoError(t, err)
 	require.EqualValues(t, tls.VersionTLS12, config.MinVersion)
 	require.EqualValues(t, tls.VersionTLS13, config.MaxVersion)
+}
+
+func TestConnect2VerificationRoots(t *testing.T) {
+	connect2TestEnv(t)
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("APPDATA", dir)
+	for _, mode := range []string{"verify-ca", "verify-full"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := connect2Context(t)
+			s := connect2Fixture(t, pgmock.ConnectionScript{Run: func(c net.Conn) error {
+				b := pgproto3.NewBackend(c, c)
+				if _, err := b.ReceiveStartupMessage(); err != nil {
+					return err
+				}
+				_, err := c.Write([]byte{'S'})
+				return err
+			}})
+			input := "host=192.0.2.1 user=test sslmode=" + mode
+			_, err := Connect2(ctx, input, ConnectOptions2{DialFunc: s.Dial})
+			var ce *ConnectionError
+			require.ErrorAs(t, err, &ce)
+			require.Equal(t, "tls-config", ce.Phase)
+			require.ErrorContains(t, err, "sslmode="+mode)
+			require.ErrorContains(t, err, "sslrootcert")
+			require.ErrorContains(t, err, "TLSProvider")
+			require.Equal(t, mode == "verify-full", strings.Contains(err.Error(), "sslrootcert=system"))
+
+			// A failed TCP dial can reach a Unix socket without needing any roots.
+			s = connect2Fixture(t, pgmock.ConnectionScript{Network: "tcp"}, pgmock.ConnectionScript{Network: "unix", Run: connect2OK()})
+			c, err := Connect2(ctx, "host=192.0.2.1,/socket user=test sslmode="+mode, ConnectOptions2{DialFunc: s.Dial})
+			require.NoError(t, err)
+			defer c.Close(ctx)
+			require.Equal(t, "unix", c.ConnectionInfo().Network)
+		})
+	}
 }
 
 func TestConnect2TLSConfigFailureStopsFallback(t *testing.T) {
