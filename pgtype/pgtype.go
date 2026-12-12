@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"reflect"
+	"strconv"
 	"time"
 )
 
@@ -2088,11 +2089,71 @@ func (w *sqlScannerWrapper) Scan(src any) error {
 		case []byte:
 			bufSrc = src
 		default:
-			bufSrc = fmt.Append(nil, bufSrc)
+			// src is already decoded (e.g. int64, float64, bool, or time.Time). If w.v points to that type, assign it
+			// directly rather than round trip it through text, which could lose precision or change a time.Time's location.
+			dst := reflect.ValueOf(w.v)
+			if setDriverValue(dst, reflect.ValueOf(src)) {
+				return nil
+			}
+
+			bufSrc = driverValueToText(w.m, t, dst, src)
 		}
 	}
 
 	return w.m.Scan(t.OID, TextFormatCode, bufSrc, w.v)
+}
+
+// setDriverValue sets the value dst points to, through any number of pointers, to src if it has src's type. e.g. dst
+// can be a *time.Time or a **time.Time for a time.Time src. Like pointerPointerScanPlan, it allocates a new value for
+// each intermediate pointer rather than write through one the caller already set. It reports whether it set the value.
+func setDriverValue(dst, src reflect.Value) bool {
+	if dst.Kind() != reflect.Pointer || dst.IsNil() {
+		return false
+	}
+
+	t := dst.Type()
+	for t.Kind() == reflect.Pointer && t.Elem() != src.Type() {
+		t = t.Elem()
+	}
+	if t.Kind() != reflect.Pointer {
+		return false
+	}
+
+	for dst.Type() != t {
+		dst = dst.Elem()
+		dst.Set(reflect.New(dst.Type().Elem()))
+	}
+	dst.Elem().Set(src)
+	return true
+}
+
+// driverValueToText converts src, a driver.Value other than string or []byte (e.g. int64, float64, bool, or
+// time.Time), to text for the codec of t to scan into dst.
+func driverValueToText(m *Map, t *Type, dst reflect.Value, src any) []byte {
+	toString := dst.Kind() == reflect.Pointer && dst.Type().Elem().Kind() == reflect.String
+
+	switch src := src.(type) {
+	case time.Time:
+		// Match database/sql, which converts a time.Time to a string with RFC 3339 rather than time.Time.String.
+		if toString {
+			return src.AppendFormat(nil, time.RFC3339Nano)
+		}
+
+		// Otherwise use the format the codec parses (e.g. a PostgreSQL date or timestamptz).
+		if buf, err := m.Encode(t.OID, TextFormatCode, src, nil); err == nil {
+			return buf
+		}
+	case float64:
+		// Use decimal notation so an integer codec accepts a whole number such as 1e6, which fmt formats as "1e+06".
+		// Strings keep fmt's format, which matches database/sql.
+		if !toString {
+			return strconv.AppendFloat(nil, src, 'f', -1, 64)
+		}
+	}
+
+	// Format numbers and bools as plain text rather than encoding them with the codec, which could convert them lossily
+	// (e.g. truncate 1.9 into an int8). The codec's text parser rejects values it cannot represent.
+	return fmt.Append(nil, src)
 }
 
 var valuerReflectType = reflect.TypeFor[driver.Valuer]()

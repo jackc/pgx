@@ -7,12 +7,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"os"
 	"reflect"
 	"regexp"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -249,6 +251,75 @@ func TestMapScanUnregisteredOIDIntoRenamedStringSQLScanner(t *testing.T) {
 	err := m.Scan(unregisteredOID, pgx.TextFormatCode, []byte(nil), &s)
 	assert.NoError(t, err)
 	assert.Equal(t, "scanned", string(s))
+}
+
+type sqlScannerTextString string
+
+// https://github.com/jackc/pgx/issues/2751
+func TestMapSQLScannerScanDriverValues(t *testing.T) {
+	m := pgtype.NewMap()
+	m.RegisterType(&pgtype.Type{Name: "sql_scanner_text", OID: unregisteredOID, Codec: &pgtype.TextCodec{}})
+	m.RegisterDefaultPgType(new(sqlScannerTextString), "sql_scanner_text")
+	m.RegisterDefaultPgType(new(*time.Time), "timestamptz")
+
+	// Sub-microsecond precision and a non-local location must survive scanning.
+	tm := time.Date(2026, 12, 12, 1, 2, 3, 123456789, time.FixedZone("", 3600))
+	// The stdlib driver returns a PostgreSQL date as midnight UTC.
+	date := time.Date(2026, 12, 12, 0, 0, 0, 0, time.UTC)
+
+	for _, tt := range []struct {
+		src      any
+		dst      any
+		expected any
+	}{
+		{src: int64(42), dst: new(int64), expected: int64(42)},
+		{src: int64(42), dst: new(int32), expected: int32(42)},
+		{src: int64(42), dst: new(float64), expected: float64(42)},
+		{src: int64(42), dst: new(string), expected: "42"},
+		{src: float64(1.5), dst: new(float64), expected: float64(1.5)},
+		{src: float64(1.5), dst: new(float32), expected: float32(1.5)},
+		{src: float64(1.5), dst: new(string), expected: "1.5"},
+		{src: float64(1e6), dst: new(int64), expected: int64(1000000)},
+		{src: float64(1e6), dst: new(string), expected: "1e+06"},
+		{src: true, dst: new(bool), expected: true},
+		{src: true, dst: new(string), expected: "true"},
+		{src: tm, dst: new(time.Time), expected: tm},
+		{src: date, dst: new(time.Time), expected: date},
+		{src: date, dst: new(*time.Time), expected: &date},
+		{src: tm, dst: new(string), expected: "2026-12-12T01:02:03.123456789+01:00"},
+		{src: tm, dst: new(sqlScannerTextString), expected: sqlScannerTextString("2026-12-12T01:02:03.123456789+01:00")},
+	} {
+		t.Run(fmt.Sprintf("%T %v to %T", tt.src, tt.src, tt.dst), func(t *testing.T) {
+			err := m.SQLScanner(tt.dst).Scan(tt.src)
+			require.NoError(t, err)
+			assert.Equal(t, tt.expected, reflect.ValueOf(tt.dst).Elem().Interface())
+		})
+	}
+
+	// Conversions that would lose information must fail rather than truncate.
+	for _, tt := range []struct {
+		src any
+		dst any
+	}{
+		{src: float64(1.9), dst: new(int64)},
+		{src: math.NaN(), dst: new(int64)},
+		{src: int64(70000), dst: new(int16)},
+	} {
+		t.Run(fmt.Sprintf("%T %v to %T fails", tt.src, tt.src, tt.dst), func(t *testing.T) {
+			err := m.SQLScanner(tt.dst).Scan(tt.src)
+			require.Error(t, err)
+		})
+	}
+
+	// Like pgx's pointer to pointer scan plan, allocate a new value rather than write through the caller's pointer.
+	t.Run("pointer to pointer does not overwrite existing value", func(t *testing.T) {
+		var orig time.Time
+		p := &orig
+		err := m.SQLScanner(&p).Scan(tm)
+		require.NoError(t, err)
+		assert.Equal(t, tm, *p)
+		assert.True(t, orig.IsZero())
+	})
 }
 
 type pgCustomInt int64
