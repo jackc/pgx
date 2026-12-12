@@ -500,6 +500,24 @@ func TestConnect2RequireClientCertificateWithoutTLS(t *testing.T) {
 	require.Len(t, s.Calls, 1)
 }
 
+func TestConnectionErrorFormatting(t *testing.T) {
+	cause := errors.New("failed")
+	for _, tc := range []struct {
+		info  ConnectionInfo
+		phase string
+		want  string
+	}{
+		{ConnectionInfo{}, "input", "connect (input): failed"},
+		{ConnectionInfo{Host: "db"}, "resolve", "connect db (resolve): failed"},
+		{ConnectionInfo{Address: "192.0.2.1:5432"}, "dial", "connect 192.0.2.1:5432 (dial): failed"},
+		{ConnectionInfo{Host: "db", Address: "192.0.2.1:5432"}, "dial", "connect 192.0.2.1:5432 db (dial): failed"},
+	} {
+		err := &ConnectionError{Info: tc.info, Phase: tc.phase, Err: cause}
+		require.EqualError(t, err, tc.want)
+		require.ErrorIs(t, err, cause)
+	}
+}
+
 func TestConnect2UnknownKeyDiagnostics(t *testing.T) {
 	connect2TestEnv(t)
 	for _, input := range []string{"search_path=private", "postgresql:///?search_path=private"} {
