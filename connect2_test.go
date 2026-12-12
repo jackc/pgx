@@ -46,7 +46,7 @@ func TestConnect2Integration(t *testing.T) {
 		t.Skip("PGX_TEST_DATABASE is not set")
 	}
 	tracer := &connect2Tracer{}
-	c, err := pgx.Connect2(ctx, input, pgx.ConnectOptions2{ConnOptions: pgx.ConnOptions{Tracer: tracer}})
+	c, err := pgx.Connect2(ctx, input, pgx.ConnectOptions2{Tracer: tracer})
 	require.NoError(t, err)
 	defer c.Close(ctx)
 	require.Same(t, c, tracer.conn)
@@ -109,6 +109,29 @@ func mockConnect2Sessions(t *testing.T, payloads ...string) *pgmock.Connections 
 		}})
 	}
 	return s
+}
+
+func TestConnect2AfterConnectHooks(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var opts pgx.ConnectOptions2
+	opts.DialFunc = mockConnect2Sessions(t, "").Dial
+	var low *pgconn.PgConn
+	var high *pgx.Conn
+	opts.ConnectOptions2.AfterConnect = func(_ context.Context, c *pgconn.PgConn) error {
+		require.Nil(t, high)
+		low = c
+		return nil
+	}
+	opts.AfterConnect = func(_ context.Context, c *pgx.Conn) error {
+		require.Same(t, low, c.PgConn())
+		high = c
+		return nil
+	}
+	conn, err := pgx.Connect2(ctx, "host=192.0.2.1 user=test sslmode=disable", opts)
+	require.NoError(t, err)
+	defer conn.Close(ctx)
+	require.Same(t, high, conn)
 }
 
 func TestConnect2DiscardsRejectedNotifications(t *testing.T) {
@@ -204,10 +227,10 @@ func TestConnect2CleanupAndSetupNotifications(t *testing.T) {
 	require.NotNil(t, low)
 	require.True(t, low.IsClosed())
 	_, err = pgx.Connect2(ctx, input, pgx.ConnectOptions2{
-		ConnOptions: pgx.ConnOptions{AfterConnect: func(_ context.Context, c *pgx.Conn) error {
+		AfterConnect: func(_ context.Context, c *pgx.Conn) error {
 			low = c.PgConn()
 			return sentinel
-		}},
+		},
 	})
 	require.ErrorIs(t, err, sentinel)
 	require.True(t, low.IsClosed())
@@ -233,10 +256,10 @@ func TestConnect2PoolAdmissionTimeout(t *testing.T) {
 				ConnectTimeout: tc.timeout,
 				Connection: pgx.ConnectOptions2{
 					ConnectOptions2: pgconn.ConnectOptions2{DialFunc: s.Dial},
-					ConnOptions: pgx.ConnOptions{AfterConnect: func(ctx context.Context, _ *pgx.Conn) error {
+					AfterConnect: func(ctx context.Context, _ *pgx.Conn) error {
 						creationDeadline, _ = ctx.Deadline()
 						return nil
-					}},
+					},
 				},
 				AfterConnect: func(ctx context.Context, c *pgx.Conn) error {
 					admitted = c
@@ -280,7 +303,7 @@ func TestConnect2PoolAndStdlibRefresh(t *testing.T) {
 	}
 	var maxConns int32 = 1
 	var zero int
-	opts := pgxpool.Options{MaxConns: maxConns, Connection: pgx.ConnectOptions2{ConnOptions: pgx.ConnOptions{StatementCacheCapacity: &zero}}}
+	opts := pgxpool.Options{MaxConns: maxConns, Connection: pgx.ConnectOptions2{StatementCacheCapacity: &zero}}
 	t.Setenv("PGAPPNAME", "first")
 	pool, err := pgxpool.New2(ctx, input, opts)
 	require.NoError(t, err)
@@ -384,7 +407,7 @@ func TestConnect2ContextAndValidation(t *testing.T) {
 			require.Equal(t, "traced", ctx.Value(connect2TraceKey{}))
 			return nil, sentinel
 		}},
-		ConnOptions: pgx.ConnOptions{Tracer: tracer},
+		Tracer: tracer,
 	})
 	require.ErrorIs(t, err, sentinel)
 	require.True(t, tracer.started)
@@ -397,7 +420,7 @@ func TestConnect2ContextAndValidation(t *testing.T) {
 			t.Fatal("invalid options reached dialer")
 			return nil, nil
 		}},
-		ConnOptions: pgx.ConnOptions{StatementCacheCapacity: &negative},
+		StatementCacheCapacity: &negative,
 	})
 	require.ErrorContains(t, err, "negative cache capacity")
 }
@@ -459,7 +482,7 @@ func TestConnect2PoolHookOrderAndAdmissionCleanup(t *testing.T) {
 	pool, err := pgxpool.New2(ctx, input, pgxpool.Options{
 		Connection: pgx.ConnectOptions2{
 			ConnectOptions2: pgconn.ConnectOptions2{AfterConnect: func(context.Context, *pgconn.PgConn) error { order = append(order, "pgconn"); return nil }},
-			ConnOptions:     pgx.ConnOptions{AfterConnect: func(context.Context, *pgx.Conn) error { order = append(order, "pgx"); return nil }},
+			AfterConnect:    func(context.Context, *pgx.Conn) error { order = append(order, "pgx"); return nil },
 		},
 		AfterConnect: func(_ context.Context, c *pgx.Conn) error {
 			order = append(order, "pool")
