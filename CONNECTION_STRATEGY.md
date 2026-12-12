@@ -74,8 +74,9 @@ without logging the captured connection string or credentials.
 
 ### Connection initialization
 
-Notifications received during `pgx.Connect2` setup hooks remain available through
-`WaitForNotification`, unless an explicit `OnNotification` handler is supplied.
+`pgx.Connect2` buffers setup notifications for `WaitForNotification` only from
+the selected session. An explicit `OnNotification` handler receives notifications
+directly from each attempt and disables buffering.
 Low-level `pgconn.Connect2` consumers must supply `OnNotification` to receive
 notifications; pgconn does not buffer them without a handler.
 
