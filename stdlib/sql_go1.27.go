@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/jackc/pgx/v5/internal/sqlscanner"
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
@@ -42,7 +43,24 @@ func (r *Rows) NextRow() error {
 // database/sql conversions for scalar destinations and sql.Scanner implementations.
 // Other destinations, such as Go slices, pgtype.Array, and pgtype.Range, are
 // scanned directly using the pgx type map.
+//
+// A scanner from pgtype.Map.SQLScanner is unwrapped: its destination is scanned as if it had been passed directly,
+// using the scanner's type map.
 func (r *Rows) ScanColumn(scanCtx driver.ScanContext, index int, dest any) error {
+	m := r.conn.conn.TypeMap()
+	fd := r.rows.FieldDescriptions()[index]
+
+	// The wrapper is unnecessary as of Go 1.27, and scanning through it would convert the column to a driver.Value and
+	// back. Only unwrap when the wrapper's map knows the column's type. Otherwise leave the wrapper to scan the
+	// driver.Value as in older versions of Go.
+	if wm, v, ok := sqlscanner.Unwrap(dest); ok {
+		if wm, ok := wm.(*pgtype.Map); ok {
+			if _, ok := wm.TypeForOID(fd.DataTypeOID); ok {
+				m, dest = wm, v
+			}
+		}
+	}
+
 	if dest == nil {
 		return errors.New("destination not a pointer")
 	}
@@ -65,8 +83,6 @@ func (r *Rows) ScanColumn(scanCtx driver.ScanContext, index int, dest any) error
 		return sql.ConvertAssign(scanCtx, dest, value)
 	}
 
-	m := r.conn.conn.TypeMap()
-	fd := r.rows.FieldDescriptions()[index]
 	return m.Scan(fd.DataTypeOID, fd.Format, src, dest)
 }
 

@@ -10,6 +10,8 @@ import (
 	"reflect"
 	"strconv"
 	"time"
+
+	"github.com/jackc/pgx/v5/internal/sqlscanner"
 )
 
 // PostgreSQL oids for common types
@@ -2061,7 +2063,7 @@ func (m *Map) Encode(oid uint32, formatCode int16, value any, buf []byte) (newBu
 // with m by calling RegisterDefaultPgType.
 //
 // As of Go 1.27, database/sql calls the driver directly to scan columns when using pgx's stdlib package, so this is
-// no longer necessary.
+// no longer necessary. The stdlib package then scans into v as if v had been passed directly, using m.
 func (m *Map) SQLScanner(v any) sql.Scanner {
 	if s, ok := v.(sql.Scanner); ok {
 		return s
@@ -2073,6 +2075,15 @@ func (m *Map) SQLScanner(v any) sql.Scanner {
 type sqlScannerWrapper struct {
 	m *Map
 	v any
+}
+
+func init() {
+	sqlscanner.Unwrap = func(s any) (m, dst any, ok bool) {
+		if w, ok := s.(*sqlScannerWrapper); ok {
+			return w.m, w.v, true
+		}
+		return nil, nil, false
+	}
 }
 
 func (w *sqlScannerWrapper) Scan(src any) error {

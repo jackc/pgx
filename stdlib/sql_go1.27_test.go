@@ -5,8 +5,11 @@ package stdlib_test
 import (
 	"database/sql"
 	"errors"
+	"fmt"
 	"os"
+	"reflect"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -348,5 +351,51 @@ func TestConnQueryPGTypeMultirange(t *testing.T) {
 		err = db.QueryRow("select null::int4multirange").Scan(&r)
 		require.NoError(t, err)
 		require.Nil(t, r)
+	})
+}
+
+type unregisteredInt64Slice []int64
+
+// pgtype.Map.SQLScanner is unnecessary as of Go 1.27. A scanner from it must scan as if its destination had been passed
+// directly.
+func TestScanSQLScannerIsTransparent(t *testing.T) {
+	m := pgtype.NewMap()
+
+	testWithAllQueryExecModes(t, func(t *testing.T, db *sql.DB) {
+		for _, tt := range []struct {
+			query string
+			dst   func() any
+		}{
+			{"select 42::int8", func() any { return new(int64) }},
+			{"select 42::int8", func() any { return new(string) }},
+			{"select 1.5::float8", func() any { return new(float64) }},
+			{"select true", func() any { return new(bool) }},
+			{"select true", func() any { return new(string) }},
+			{"select '2026-09-07'::date", func() any { return new(time.Time) }},
+			{"select '2026-09-07'::date", func() any { return new(string) }},
+			{"select '2026-12-12 01:02:03.123456+01'::timestamptz", func() any { return new(time.Time) }},
+			{"select '{1,2,3}'::bigint[]", func() any { return new([]int64) }},
+			{"select null::bigint[]", func() any { return new([]int64) }},
+			{"select int4range(1, 5)", func() any { return new(pgtype.Range[pgtype.Int4]) }},
+			// Neither type is registered with m, so the wrapper alone cannot scan into them.
+			{"select '{1,2,3}'::bigint[]", func() any { return new(unregisteredInt64Slice) }},
+			{"select 42::int8", func() any { return new(*int64) }},
+			{"select null::int8", func() any { return new(*int64) }},
+		} {
+			direct := tt.dst()
+			t.Run(fmt.Sprintf("%s into %T", tt.query, direct), func(t *testing.T) {
+				err := db.QueryRow(tt.query).Scan(direct)
+				require.NoError(t, err)
+
+				wrapped := tt.dst()
+				err = db.QueryRow(tt.query).Scan(m.SQLScanner(wrapped))
+				require.NoError(t, err)
+				assert.Equal(t, reflect.ValueOf(direct).Elem().Interface(), reflect.ValueOf(wrapped).Elem().Interface())
+			})
+		}
+
+		// The wrapper itself would panic on a nil destination.
+		err := db.QueryRow("select 42::int8").Scan(m.SQLScanner((*int64)(nil)))
+		require.Error(t, err)
 	})
 }
