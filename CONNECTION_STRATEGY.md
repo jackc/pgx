@@ -119,6 +119,25 @@ provider-supplied client certificates. `require` checks that the server asked
 for a certificate and the client sent one before accepting the connection.
 This check does not establish that the server validated the certificate.
 
+### Server certificate verification
+
+When migrating from legacy pgx, check how your application selects trusted
+roots. Legacy pgx can use Go's system roots implicitly. `Connect2` follows
+libpq and requires a root source for `verify-ca` and `verify-full`.
+
+- To use the system trust store, specify `sslmode=verify-full sslrootcert=system`.
+  Setting `sslrootcert=system` alone also selects `verify-full`. An explicitly
+  weaker mode, including `verify-ca`, is rejected.
+- For either mode, set `sslrootcert` to a PEM file, install the default
+  `~/.postgresql/root.crt` (`%APPDATA%\postgresql\root.crt` on Windows), or
+  supply `TLSMaterial.RootCAs` through `TLSProvider`.
+
+The connection checks for roots during TLS setup, after dialing. This lets a
+provider choose roots for the selected address. Unix sockets skip TLS, so a
+socket fallback can still succeed when a TCP dial fails and no roots are set.
+
+### Hooks and pool admission
+
 Hook order is network/TLS setup, authentication/startup, target selection,
 application validation, low-level `AfterConnect`, pgx cache setup,
 pgx `AfterConnect`, then pool admission. Validation rejects the entire logical

@@ -71,6 +71,17 @@ func (s *connectSettings) tlsConfig(ctx context.Context, info ConnectionInfo) (*
 			return nil, err
 		}
 	}
+	// Check roots only when TLS is used. A Unix socket in the same host list
+	// can be selected without loading any TLS material.
+	mode := v["sslmode"]
+	if c.RootCAs == nil {
+		switch mode {
+		case "verify-full":
+			return nil, errors.New("sslmode=verify-full requires trusted roots from an sslrootcert file, sslrootcert=system, or TLSProvider")
+		case "verify-ca":
+			return nil, errors.New("sslmode=verify-ca requires trusted roots from an sslrootcert file or TLSProvider")
+		}
+	}
 	if v["sslcertmode"] != "disable" {
 		c.Certificates = material.Certificates
 		cert, key := v["sslcert"], v["sslkey"]
@@ -90,7 +101,6 @@ func (s *connectSettings) tlsConfig(ctx context.Context, info ConnectionInfo) (*
 		}
 	}
 
-	mode := v["sslmode"]
 	host := info.Host
 	if host == "" {
 		host = s.hostAddress(info)
@@ -102,9 +112,6 @@ func (s *connectSettings) tlsConfig(ctx context.Context, info ConnectionInfo) (*
 		c.NextProtos = []string{"postgresql"}
 	}
 	verify := mode == "verify-full" || mode == "verify-ca" || mode == "require" && c.RootCAs != nil
-	if (mode == "verify-full" || mode == "verify-ca") && c.RootCAs == nil {
-		return nil, errors.New("sslmode requires a root certificate source")
-	}
 	if verify {
 		c.VerifyConnection = func(cs tls.ConnectionState) error {
 			if len(cs.PeerCertificates) == 0 {
