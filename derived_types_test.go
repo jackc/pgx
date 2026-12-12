@@ -231,8 +231,11 @@ func TestLoadTypesExactAndFoldedNames(t *testing.T) {
 
 	defaultConnTestRunner.RunTest(context.Background(), t, func(ctx context.Context, t testing.TB, conn *pgx.Conn) {
 		_, err := conn.Exec(ctx, `
+drop schema if exists loadtypes_other cascade;
 drop type if exists color cascade;
-drop type if exists "Color" cascade;`)
+drop type if exists "Color" cascade;
+drop type if exists "a.b" cascade;
+drop type if exists "a""b" cascade;`)
 		require.NoError(t, err)
 
 		var encoding string
@@ -246,12 +249,19 @@ drop type if exists "Color" cascade;`)
 		}
 
 		_, err = conn.Exec(ctx, `
+create schema loadtypes_other;
 create type COLOR as enum ('lower');
-create type "Color" as enum ('exact');`)
+create type "Color" as enum ('exact');
+create type loadtypes_other."Color" as enum ('other');
+create type "a.b" as enum ('dot');
+create type "a""b" as enum ('quote');`)
 		require.NoError(t, err)
 		defer conn.Exec(ctx, `
+drop schema if exists loadtypes_other cascade;
 drop type if exists color cascade;
-drop type if exists "Color" cascade;`)
+drop type if exists "Color" cascade;
+drop type if exists "a.b" cascade;
+drop type if exists "a""b" cascade;`)
 
 		if utf8Database {
 			_, err = conn.Exec(ctx, `create type ÄBC as enum ('utf8')`)
@@ -259,21 +269,24 @@ drop type if exists "Color" cascade;`)
 			defer conn.Exec(ctx, `drop type if exists "Äbc" cascade`)
 		}
 
-		oidForName := func(name string) uint32 {
+		oidForName := func(schema, name string) uint32 {
 			t.Helper()
 			var oid uint32
 			err = conn.QueryRow(ctx, `
 select pg_type.oid
 from pg_type
 join pg_namespace on pg_namespace.oid = pg_type.typnamespace
-where pg_type.typname = $1 and pg_namespace.nspname = current_schema()`, name).Scan(&oid)
+where pg_type.typname = $2 and pg_namespace.nspname = $1`, schema, name).Scan(&oid)
 			require.NoError(t, err)
 			return oid
 		}
 
-		colorOID := oidForName("color")
-		exactColorOID := oidForName("Color")
-		colorArrayOID := oidForName("_color")
+		colorOID := oidForName("public", "color")
+		exactColorOID := oidForName("public", "Color")
+		otherExactColorOID := oidForName("loadtypes_other", "Color")
+		colorArrayOID := oidForName("public", "_color")
+		dotOID := oidForName("public", "a.b")
+		quoteOID := oidForName("public", `a"b`)
 
 		containsOID := func(types []*pgtype.Type, oid uint32) bool {
 			for _, typ := range types {
@@ -321,11 +334,40 @@ where pg_type.typname = $1 and pg_namespace.nspname = current_schema()`, name).S
 		require.False(t, containsOID(types, colorOID), "quoted Color lookup must not fall back to color")
 
 		types = load(`public."Color"`)
-		require.True(t, containsOID(types, exactColorOID), "schema-qualified quoted Color lookup must return the exact catalog OID")
+		require.True(t, containsOID(types, exactColorOID), "schema-qualified quoted Color lookup must return the public catalog OID")
 		require.False(t, containsOID(types, colorOID), "schema-qualified quoted Color lookup must not fall back to color")
+		require.False(t, containsOID(types, otherExactColorOID), "schema-qualified quoted Color lookup must not return the same-named type in another schema")
+
+		types = load(`loadtypes_other."Color"`)
+		require.True(t, containsOID(types, otherExactColorOID), "the second schema lookup must return its own quoted Color OID")
+		require.False(t, containsOID(types, exactColorOID), "the second schema lookup must not return the public quoted Color OID")
+
+		types = load("a.b")
+		require.True(t, containsOID(types, dotOID), "raw dotted lookup must return the literal a.b catalog OID")
+
+		types = load("public.a.b")
+		require.True(t, containsOID(types, dotOID), "raw schema-qualified dotted lookup must return the literal a.b catalog OID")
+
+		types = load(`"a.b"`)
+		require.True(t, containsOID(types, dotOID), "SQL-quoted dotted lookup must return the literal a.b catalog OID")
+
+		types = load(`public."a.b"`)
+		require.True(t, containsOID(types, dotOID), "schema-qualified SQL-quoted dotted lookup must return the literal a.b catalog OID")
+
+		types = load("a\"b")
+		require.True(t, containsOID(types, quoteOID), "raw quote-containing lookup must return the literal quote catalog OID")
+
+		types = load("public.a\"b")
+		require.True(t, containsOID(types, quoteOID), "raw schema-qualified quote-containing lookup must return the literal quote catalog OID")
+
+		types = load(`"a""b"`)
+		require.True(t, containsOID(types, quoteOID), "SQL-quoted quote-containing lookup must return the literal quote catalog OID")
+
+		types = load(`public."a""b"`)
+		require.True(t, containsOID(types, quoteOID), "schema-qualified SQL-quoted quote-containing lookup must return the literal quote catalog OID")
 
 		if utf8Database {
-			utf8OID := oidForName("Äbc")
+			utf8OID := oidForName("public", "Äbc")
 
 			types = load("Äbc")
 			require.True(t, containsOID(types, utf8OID), "exact UTF-8 catalog name must match")

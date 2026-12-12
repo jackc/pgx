@@ -20,18 +20,45 @@ func buildLoadDerivedTypesSQL(pgVersion int64) string {
 	parts := make([]string, 0, 10)
 
 	// Each of the type names provided might be found in pg_class or pg_type.
-	// Exact catalog names are matched before folded fallback names for the same input.
+	// Raw exact names are matched before parsed names and folded fallback names for the same input.
 	parts = append(parts, `
 WITH RECURSIVE
-input_names(exact_schema, exact_type, folded_schema, folded_type) AS (
-    SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::text[])
+input_names(raw_name, exact_schema, exact_type, folded_schema, folded_type) AS (
+    SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[])
 ),
-resolved_input_names(schema_name, type_name) AS (
-    SELECT CASE WHEN exact_match.has_exact THEN i.exact_schema ELSE i.folded_schema END,
-           CASE WHEN exact_match.has_exact THEN i.exact_type ELSE i.folded_type END
+resolved_input_names(input_name, schema_name, type_name, use_raw) AS (
+    SELECT i.raw_name,
+           CASE WHEN name_match.has_exact THEN i.exact_schema ELSE i.folded_schema END,
+           CASE WHEN name_match.has_exact THEN i.exact_type ELSE i.folded_type END,
+           name_match.has_raw
     FROM input_names i
     CROSS JOIN LATERAL (
         SELECT (
+            EXISTS (
+                SELECT 1
+                FROM pg_catalog.pg_class
+                WHERE pg_catalog.pg_table_is_visible(pg_class.oid)
+                  AND pg_class.relname = i.raw_name
+            )
+            OR EXISTS (
+                SELECT 1
+                FROM pg_catalog.pg_class
+                JOIN pg_catalog.pg_namespace n ON n.oid = pg_class.relnamespace
+                WHERE n.nspname || '.' || pg_class.relname = i.raw_name
+            )
+            OR EXISTS (
+                SELECT 1
+                FROM pg_catalog.pg_type
+                WHERE pg_type.typname = i.raw_name
+            )
+            OR EXISTS (
+                SELECT 1
+                FROM pg_catalog.pg_type
+                JOIN pg_catalog.pg_namespace n ON n.oid = pg_type.typnamespace
+                WHERE n.nspname || '.' || pg_type.typname = i.raw_name
+            )
+        ) AS has_raw,
+        (
             EXISTS (
                 SELECT 1
                 FROM pg_catalog.pg_class
@@ -62,24 +89,27 @@ resolved_input_names(schema_name, type_name) AS (
                   AND pg_type.typname = i.exact_type
             )
         ) AS has_exact
-    ) exact_match
+    ) name_match
 ),
 -- find the OIDs in pg_class which match one of the provided type names
 selected_classes(oid,reltype) AS (
     -- this query uses the namespace search path, so will match type names without a schema prefix
     SELECT pg_class.oid, pg_class.reltype
     FROM resolved_input_names i
-    JOIN pg_catalog.pg_class ON i.schema_name = ''
-      AND pg_catalog.pg_table_is_visible(pg_class.oid)
-      AND pg_class.relname = i.type_name
+    JOIN pg_catalog.pg_class ON pg_catalog.pg_table_is_visible(pg_class.oid)
+      AND (
+        (i.use_raw AND pg_class.relname = i.input_name)
+        OR (NOT i.use_raw AND i.schema_name = '' AND pg_class.relname = i.type_name)
+      )
 UNION ALL
-    -- this query will only match type names which include the schema prefix
+    -- this query matches schema-qualified raw input exactly, or the parsed schema prefix when raw did not match
     SELECT pg_class.oid, pg_class.reltype
-    FROM resolved_input_names i
-    JOIN pg_catalog.pg_namespace n ON n.nspname = i.schema_name
-    JOIN pg_catalog.pg_class ON pg_class.relnamespace = n.oid
-      AND pg_class.relname = i.type_name
-    WHERE i.schema_name <> ''
+    FROM pg_catalog.pg_class
+    JOIN pg_catalog.pg_namespace n ON n.oid = pg_class.relnamespace
+    JOIN resolved_input_names i ON (
+        (i.use_raw AND n.nspname || '.' || pg_class.relname = i.input_name)
+        OR (NOT i.use_raw AND i.schema_name <> '' AND n.nspname = i.schema_name AND pg_class.relname = i.type_name)
+    )
 ),
 selected_types(oid) AS (
     -- collect the OIDs from pg_types which correspond to the selected classes
@@ -89,15 +119,18 @@ UNION ALL
     -- as well as any other type names which match our criteria
     SELECT pg_type.oid
     FROM resolved_input_names i
-    JOIN pg_catalog.pg_type ON i.schema_name = ''
-      AND pg_type.typname = i.type_name
+    JOIN pg_catalog.pg_type ON (
+        (i.use_raw AND pg_type.typname = i.input_name)
+        OR (NOT i.use_raw AND i.schema_name = '' AND pg_type.typname = i.type_name)
+    )
 UNION ALL
     SELECT pg_type.oid
-    FROM resolved_input_names i
-    JOIN pg_catalog.pg_namespace n ON n.nspname = i.schema_name
-    JOIN pg_catalog.pg_type ON pg_type.typnamespace = n.oid
-      AND pg_type.typname = i.type_name
-    WHERE i.schema_name <> ''
+    FROM pg_catalog.pg_type
+    JOIN pg_catalog.pg_namespace n ON n.oid = pg_type.typnamespace
+    JOIN resolved_input_names i ON (
+        (i.use_raw AND n.nspname || '.' || pg_type.typname = i.input_name)
+        OR (NOT i.use_raw AND i.schema_name <> '' AND n.nspname = i.schema_name AND pg_type.typname = i.type_name)
+    )
 ),
 -- this builds a parent/child mapping of objects, allowing us to know
 -- all the child (ie: dependent) types that a parent (type) requires
@@ -310,7 +343,7 @@ func (c *Conn) LoadTypes(ctx context.Context, typeNames []string) ([]*pgtype.Typ
 	// the SQL not support recent structures such as multirange
 	serverVersion, _ := serverVersion(c)
 	sql := buildLoadDerivedTypesSQL(serverVersion)
-	rows, err := c.Query(ctx, sql, QueryResultFormats{TextFormatCode}, exactSchemas, exactTypes, foldedSchemas, foldedTypes)
+	rows, err := c.Query(ctx, sql, QueryResultFormats{TextFormatCode}, typeNames, exactSchemas, exactTypes, foldedSchemas, foldedTypes)
 	if err != nil {
 		return nil, fmt.Errorf("While generating load types query: %w", err)
 	}
