@@ -157,13 +157,14 @@ type baseRows struct {
 	conn              *Conn
 	multiResultReader *pgconn.MultiResultReader
 
-	queryTracer QueryTracer
-	batchTracer BatchTracer
-	ctx         context.Context
-	startTime   time.Time
-	sql         string
-	args        []any
-	rowCount    int
+	queryTracer         QueryTracer
+	renderedQueryTracer RenderedQueryTracer
+	batchTracer         BatchTracer
+	ctx                 context.Context
+	startTime           time.Time
+	sql                 string
+	args                []any
+	rowCount            int
 }
 
 func (rows *baseRows) FieldDescriptions() []pgconn.FieldDescription {
@@ -204,8 +205,13 @@ func (rows *baseRows) Close() {
 
 	if rows.batchTracer != nil {
 		rows.batchTracer.TraceBatchQuery(rows.ctx, rows.conn, TraceBatchQueryData{SQL: rows.sql, Args: rows.args, CommandTag: rows.commandTag, Err: rows.err, ReadStartTime: rows.startTime})
-	} else if rows.queryTracer != nil {
-		rows.queryTracer.TraceQueryEnd(rows.ctx, rows.conn, TraceQueryEndData{rows.commandTag, rows.err})
+	} else {
+		if rows.queryTracer != nil {
+			rows.queryTracer.TraceQueryEnd(rows.ctx, rows.conn, TraceQueryEndData{CommandTag: rows.commandTag, Err: rows.err})
+		}
+		if rows.renderedQueryTracer != nil {
+			rows.renderedQueryTracer.TraceRenderedQueryEnd(rows.ctx, rows.conn, TraceRenderedQueryEndData{CommandTag: rows.commandTag, Err: rows.err})
+		}
 	}
 
 	// Zero references to other memory allocations. This allows them to be GC'd even when the Rows still referenced. In

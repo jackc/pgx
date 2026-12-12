@@ -96,8 +96,9 @@ func TestContextGetsPassedToLogMethod(t *testing.T) {
 		ctx = context.WithValue(ctx, "ctxdata", "foo")
 		_, err := conn.Exec(ctx, `;`)
 		require.NoError(t, err)
-		require.Len(t, logger.logs, 1)
+		require.Len(t, logger.logs, 2)
 		require.Equal(t, "foo", logger.logs[0].data["ctxdata"])
+		require.Equal(t, "foo", logger.logs[1].data["ctxdata"])
 	})
 }
 
@@ -134,8 +135,8 @@ func TestLoggerFunc(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if strings.TrimSpace(buf.String()) != testMsg {
-		t.Errorf("Expected logger function to return '%s', but it was '%s'", testMsg, buf.String())
+	if strings.Count(buf.String(), testMsg) != 2 {
+		t.Errorf("Expected logger function to return '%s' 2 times, but it was '%s'", testMsg, buf.String())
 	}
 }
 
