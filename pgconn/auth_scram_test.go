@@ -2,8 +2,10 @@ package pgconn
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/sha512"
@@ -14,6 +16,9 @@ import (
 	"fmt"
 	"math/big"
 	"net"
+	"os"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -277,28 +282,119 @@ func TestScramClientFinalMessage(t *testing.T) {
 	})
 }
 
+// scramPasswordPreparationTests are the expected results of PostgreSQL's
+// pg_saslprep. A failed preparation leaves the password unchanged.
+var scramPasswordPreparationTests = []struct {
+	name     string
+	password string
+	want     string
+}{
+	{"ASCII", "secret", "secret"},
+	{"ASCII control character", "a\u0007b", "a\u0007b"},
+	{"normalization", "A\u030a", "\u00c5"},
+	{"compatibility normalization", "pass-\uff26", "pass-F"},
+	{"Hangul syllables", "\ube44\ubc00\ubc88\ud638", "\ube44\ubc00\ubc88\ud638"},
+	{"Hangul compatibility jamo", "pass-\u314b", "pass-\u110f"},
+	{"space mapping", "a\u00a0b", "a b"},
+	{"zero width space mapping", "a\u200bb", "a b"},
+	{"mapped to nothing", "soft\u00adhyphen", "softhyphen"},
+	{"only mapped to nothing", "\u00ad\u200c", "\u00ad\u200c"},
+	{"assigned supplementary character", "A\u030a\U00010400", "\u00c5\U00010400"},
+	{"prohibited character", "A\u030a\u0007", "A\u030a\u0007"},
+	{"prohibited non-ASCII character", "\uff26\ue000", "\uff26\ue000"},
+	{"unassigned BMP character", "A\u030a\u0221", "A\u030a\u0221"},
+	{"unassigned with compatibility decomposition", "pass\u2c7c", "pass\u2c7c"},
+	{"Unicode 16 character", "A\u030a\U0001fae9", "A\u030a\U0001fae9"},
+	{"Unicode 17 character", "A\u030a\U0001faea", "A\u030a\U0001faea"},
+	{"unassigned preserves space mapping", "a\u00a0\U0001faea", "a\u00a0\U0001faea"},
+	{"right-to-left", "\u05d0\uff11\u05d1", "\u05d01\u05d1"},
+	{"right-to-left with left-to-right character", "\u05d0\uff26\u05d1", "\u05d0\uff26\u05d1"},
+	{"right-to-left not last", "\u05d0\uff11", "\u05d0\uff11"},
+	// x/text would insert U+034F after 30 non-starters; PostgreSQL does not.
+	{"long run of combining marks", "x" + strings.Repeat("\u0301", 31), "x" + strings.Repeat("\u0301", 31)},
+	{"mapped long run of combining marks", "\u00a0x" + strings.Repeat("\u0301", 31), " x" + strings.Repeat("\u0301", 31)},
+	{"composed long run of combining marks", "a" + strings.Repeat("\u0301", 35), "\u00e1" + strings.Repeat("\u0301", 34)},
+}
+
 func TestScramClientPasswordPreparation(t *testing.T) {
 	t.Parallel()
 
-	for _, tt := range []struct {
-		name     string
-		password string
-		want     string
-	}{
-		{"ASCII", "secret", "secret"},
-		{"normalization", "A\u030a", "\u00c5"},
-		{"space mapping", "a\u00a0b", "a b"},
-		{"assigned supplementary character", "A\u030a\U00010400", "\u00c5\U00010400"},
-		{"prohibited character", "A\u030a\u0007", "A\u030a\u0007"},
-		{"unassigned BMP character", "A\u030a\u0221", "A\u030a\u0221"},
-		{"Unicode 16 character", "A\u030a\U0001fae9", "A\u030a\U0001fae9"},
-		{"Unicode 17 character", "A\u030a\U0001faea", "A\u030a\U0001faea"},
-		{"unassigned preserves space mapping", "a\u00a0\U0001faea", "a\u00a0\U0001faea"},
-	} {
+	for _, tt := range scramPasswordPreparationTests {
 		t.Run(tt.name, func(t *testing.T) {
 			sc, err := newScramClient([]string{scramSHA256Name}, tt.password)
 			require.NoError(t, err)
 			require.Equal(t, tt.want, sc.password)
+		})
+	}
+
+	// The server cannot store a password that is not valid UTF-8, so this case
+	// is not in scramPasswordPreparationTests.
+	require.Equal(t, "\uff26\xff", normalizeScramPassword("\uff26\xff"))
+}
+
+// TestScramPasswordPreparationMatchesServer checks that pgx prepares each
+// password as the server does when it computes the SCRAM secret.
+func TestScramPasswordPreparationMatchesServer(t *testing.T) {
+	t.Parallel()
+
+	connString := os.Getenv("PGX_TEST_DATABASE")
+	if connString == "" {
+		t.Skip("Skipping due to missing environment variable PGX_TEST_DATABASE")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	conn, err := Connect(ctx, connString)
+	require.NoError(t, err)
+	defer conn.Close(ctx)
+
+	if conn.ParameterStatus("crdb_version") != "" {
+		t.Skip("CockroachDB does not prepare passwords with SASLprep")
+	}
+	if conn.ParameterStatus("server_encoding") != "UTF8" {
+		t.Skip("Storing non-ASCII passwords unchanged requires a UTF8 database")
+	}
+	if conn.ParameterStatus("is_superuser") != "on" {
+		t.Skip("Reading SCRAM secrets from pg_authid requires a superuser")
+	}
+	_, err = conn.Exec(ctx, "set client_encoding = 'UTF8'").ReadAll()
+	require.NoError(t, err)
+
+	for _, tt := range scramPasswordPreparationTests {
+		t.Run(tt.name, func(t *testing.T) {
+			literal, err := conn.EscapeString(tt.password)
+			require.NoError(t, err)
+
+			// The role is rolled back, so it is never visible to other sessions. Roll
+			// back in a cleanup so that a failed case does not leave the shared
+			// connection in an aborted transaction for the cases after it.
+			t.Cleanup(func() { conn.Exec(ctx, "rollback").ReadAll() })
+			results, err := conn.Exec(ctx, `begin;
+set local password_encryption = 'scram-sha-256';
+create role pgx_scram_preparation_test password '`+literal+`';
+select rolpassword from pg_authid where rolname = 'pgx_scram_preparation_test'`).ReadAll()
+			require.NoError(t, err)
+			require.Len(t, results, 4)
+			require.Len(t, results[3].Rows, 1)
+			secret := string(results[3].Rows[0][0])
+
+			// SCRAM-SHA-256$<iterations>:<salt>$<StoredKey>:<ServerKey>
+			mechanism, rest, _ := strings.Cut(secret, "$")
+			require.Equal(t, "SCRAM-SHA-256", mechanism)
+			params, keys, _ := strings.Cut(rest, "$")
+			iterationsText, saltText, _ := strings.Cut(params, ":")
+			iterations, err := strconv.Atoi(iterationsText)
+			require.NoError(t, err)
+			salt, err := base64.StdEncoding.DecodeString(saltText)
+			require.NoError(t, err)
+
+			saltedPassword, err := pbkdf2.Key(sha256.New, normalizeScramPassword(tt.password), salt, iterations, 32)
+			require.NoError(t, err)
+			storedKey := sha256.Sum256(computeHMAC(saltedPassword, []byte("Client Key")))
+			serverKey := computeHMAC(saltedPassword, []byte("Server Key"))
+			want := base64.StdEncoding.EncodeToString(storedKey[:]) + ":" + base64.StdEncoding.EncodeToString(serverKey)
+			require.Equal(t, want, keys)
 		})
 	}
 }
