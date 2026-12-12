@@ -39,7 +39,7 @@ func (c *PgConn) gssAuth() error {
 	}
 	cli, err := newGSS()
 	if err != nil {
-		return err
+		return fmt.Errorf("creating GSS provider: %w", err)
 	}
 
 	var nextData []byte
@@ -55,7 +55,7 @@ func (c *PgConn) gssAuth() error {
 		nextData, err = cli.GetInitToken(c.runtime.Host, service)
 	}
 	if err != nil {
-		return err
+		return fmt.Errorf("getting GSS initial token: %w", err)
 	}
 
 	for {
@@ -74,7 +74,7 @@ func (c *PgConn) gssAuth() error {
 		var done bool
 		done, nextData, err = cli.Continue(resp.Data)
 		if err != nil {
-			return err
+			return fmt.Errorf("continuing GSS exchange: %w", err)
 		}
 		if done {
 			break
