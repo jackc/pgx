@@ -164,13 +164,17 @@ func TestConnect2TLSRefreshIdentityAndProvider(t *testing.T) {
 	root := filepath.Join(dir, "root.pem")
 	crt := filepath.Join(dir, "client.pem")
 	key := filepath.Join(dir, "client.key")
+	// Pass native paths without connection string backslash escaping.
+	t.Setenv("PGSSLROOTCERT", root)
+	t.Setenv("PGSSLCERT", crt)
+	t.Setenv("PGSSLKEY", key)
 	var old *tls.Config
 	for i := range 2 {
 		certPEM, keyPEM, cert := connect2Certificate(t, "db.example")
 		require.NoError(t, os.WriteFile(root, certPEM, 0o600))
 		require.NoError(t, os.WriteFile(crt, certPEM, 0o600))
 		require.NoError(t, os.WriteFile(key, keyPEM, 0o600))
-		input := "host=db.example hostaddr=192.0.2.1 user=test sslmode=verify-full sslsni=0 sslrootcert='" + root + "' sslcert='" + crt + "' sslkey='" + key + "'"
+		input := "host=db.example hostaddr=192.0.2.1 user=test sslmode=verify-full sslsni=0"
 		s, err := resolveConnectSettings(input, ConnectOptions2{})
 		require.NoError(t, err)
 		config, err := s.tlsConfig(ctx, ConnectionInfo{Host: "db.example", Address: net.JoinHostPort("192.0.2.1", "5432")})
