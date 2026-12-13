@@ -92,12 +92,26 @@ before dialing and never sent to the server. Set `StatementCacheCapacity`,
 ### Refresh and ownership
 
 Each physical connection resolves string > service > environment > defaults,
-then normalizes once for that operation. An explicitly empty value can override
-a lower-priority value. For example, `sslmode=''`, an empty `PGSSLMODE`, and
-an empty `sslmode` in a service file all fail validation if selected.
-The same applies to `channel_binding`, `target_session_attrs`, and the minimum
-and maximum PostgreSQL protocol versions. Empty port positions select the
-default port and an empty database name defaults to the user.
+then validates the selected values. An explicitly empty value can override a
+lower-priority value. For example, `sslmode=''` overrides `PGSSLMODE=verify-full`
+and fails validation before dialing.
+
+When migrating from legacy pgx, check environment files and container templates.
+Unset optional variables to use their defaults. `Connect2` rejects an empty
+value for any of the following variables unless the connection string or a
+service supplies a higher-priority value.
+
+| Setting | Environment variables that reject empty values |
+| --- | --- |
+| TLS | `PGSSLMODE`, `PGSSLCERTMODE`, `PGSSLNEGOTIATION`, `PGSSLCOMPRESSION` |
+| Authentication and GSS encryption | `PGCHANNELBINDING`, `PGGSSENCMODE` |
+| Host selection | `PGTARGETSESSIONATTRS`, `PGLOADBALANCEHOSTS` |
+| PostgreSQL protocol versions | `PGMINPROTOCOLVERSION`, `PGMAXPROTOCOLVERSION` |
+
+Legacy pgx also rejects an empty `PGSSLCERTMODE` and ignores the other blank
+variables in the table. The TLS version limits `PGSSLMINPROTOCOLVERSION` and
+`PGSSLMAXPROTOCOLVERSION` accept empty values. Empty port positions select
+the default port and an empty database name defaults to the user.
 
 A pool checkout or database/sql reuse keeps the existing session.
 Replacement connections resolve environment/service
