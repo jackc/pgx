@@ -208,6 +208,39 @@ func TestConnect2PreferRefusalUsesSameSocket(t *testing.T) {
 	require.Len(t, s.Calls, 1)
 }
 
+func TestConnect2FailureOrder(t *testing.T) {
+	connect2TestEnv(t)
+	s := connect2Fixture(t,
+		pgmock.ConnectionScript{},
+		pgmock.ConnectionScript{Run: connect2Server(&pgproto3.ErrorResponse{Severity: "FATAL", Code: "28P01", Message: "fixture"})},
+	)
+	_, err := Connect2(connect2Context(t), "host=missing,db,unused user=test sslmode=disable", ConnectOptions2{
+		DialFunc: s.Dial,
+		LookupFunc: func(_ context.Context, host string) ([]string, error) {
+			if host == "missing" {
+				return nil, errors.New("no such host")
+			}
+			require.Equal(t, "db", host)
+			return []string{"192.0.2.1:bad", "192.0.2.2", "192.0.2.3"}, nil
+		},
+	})
+	var joined interface{ Unwrap() []error }
+	require.ErrorAs(t, err, &joined)
+	type attempt struct{ phase, host, address string }
+	var attempts []attempt
+	for _, failure := range joined.Unwrap() {
+		var ce *ConnectionError
+		require.ErrorAs(t, failure, &ce)
+		attempts = append(attempts, attempt{ce.Phase, ce.Info.Host, ce.Info.Address})
+	}
+	require.Equal(t, []attempt{
+		{"resolve", "missing", ""},
+		{"resolve", "db", "192.0.2.1:bad"},
+		{"dial", "db", "192.0.2.2:5432"},
+		{"startup", "db", "192.0.2.3:5432"},
+	}, attempts)
+}
+
 func TestConnect2StartupTransitions(t *testing.T) {
 	for _, tc := range []struct {
 		name, code string
@@ -321,13 +354,16 @@ func TestConnect2TargetSkipsHostAndRelaxedPass(t *testing.T) {
 	connect2TestEnv(t)
 	primary := connect2OK(&pgproto3.ParameterStatus{Name: "in_hot_standby", Value: "off"})
 	s := connect2Fixture(t, pgmock.ConnectionScript{Address: "192.0.2.1:5432", Run: primary}, pgmock.ConnectionScript{Address: "192.0.2.3:5432", Run: primary}, pgmock.ConnectionScript{Address: "192.0.2.1:5432", Run: primary}, pgmock.ConnectionScript{Address: "192.0.2.3:5432", Run: primary})
-	var lookups, validated []string
+	var lookups, passwords, validated []string
 	c, err := Connect2(connect2Context(t), "host=first,second user=test sslmode=disable target_session_attrs=prefer-standby", ConnectOptions2{DialFunc: s.Dial, LookupFunc: func(_ context.Context, h string) ([]string, error) {
 		lookups = append(lookups, h)
 		if h == "first" {
 			return []string{"192.0.2.1", "192.0.2.2"}, nil
 		}
 		return []string{"192.0.2.3"}, nil
+	}, PasswordProvider: func(_ context.Context, info ConnectionInfo) (string, error) {
+		passwords = append(passwords, info.Host)
+		return "", nil
 	}, ValidateConnect: func(_ context.Context, _ *PgConn, i ConnectionInfo) error {
 		validated = append(validated, i.Host)
 		if i.Host == "first" {
@@ -338,6 +374,7 @@ func TestConnect2TargetSkipsHostAndRelaxedPass(t *testing.T) {
 	require.NoError(t, err)
 	c.Close(context.Background())
 	require.Equal(t, []string{"first", "second", "first", "second"}, lookups)
+	require.Equal(t, []string{"first", "second"}, passwords)
 	require.Equal(t, []string{"first", "second"}, validated)
 }
 
