@@ -62,8 +62,8 @@ _.file = ['.dev/ports.env', '.dev/derived.env']
 # Intel). Neither exists on Linux, where a nonexistent PATH entry is simply ignored, so this is
 # inert in the devcontainer.
 _.path = [
-  '/opt/homebrew/opt/postgresql@18/bin',
-  '/usr/local/opt/postgresql@18/bin',
+  '/opt/homebrew/opt/postgresql@19/bin',
+  '/usr/local/opt/postgresql@19/bin',
 ]
 
 # process-compose's control API address. The port comes from this checkout's allocation
@@ -86,11 +86,11 @@ description = "Bootstrap this checkout: allocate its ports, decode its certifica
 run = "ruby scripts/devenv.rb ensure"
 
 [tasks.dev]
-description = "Start PostgreSQL 18 and this checkout's on-demand database supervisor"
+description = "Start PostgreSQL 19 and this checkout's on-demand database supervisor"
 run = "ruby scripts/dev.rb"
 
 [tasks."dev:all"]
-description = "Start PostgreSQL 14-18 and CockroachDB eagerly under process-compose"
+description = "Start PostgreSQL 15-19 and CockroachDB eagerly under process-compose"
 run = "ruby scripts/dev.rb all"
 
 [tasks."dev:down"]
@@ -121,11 +121,11 @@ run = "rake dev:ports:overwrite"
 # --- Databases -----------------------------------------------------------------------------------
 
 [tasks."db:start"]
-description = "Prewarm database targets (default: pg18); e.g. mise run db:start pg16 crdb"
+description = "Prewarm database targets (default: pg19); e.g. mise run db:start pg16 crdb"
 run = "ruby scripts/dev_services.rb start"
 
 [tasks."db:stop"]
-description = "Stop database targets (default: pg18); e.g. mise run db:stop pg16 crdb"
+description = "Stop database targets (default: pg19); e.g. mise run db:stop pg16 crdb"
 run = "ruby scripts/dev_services.rb stop"
 
 # These call scripts/devdb.rb rather than the equivalent rake tasks. mise APPENDS a task's
@@ -153,11 +153,11 @@ run = "ruby scripts/devdb.rb reset"
 # --- Test, format, generate ------------------------------------------------------------------------
 
 [tasks.test]
-description = "Run the test suite against one target (default pg18); e.g. mise run test pg16"
+description = "Run the test suite against one target (default pg19); e.g. mise run test pg16"
 run = "./test.sh"
 
 [tasks."test:all"]
-description = "Run the test suite against every target: PostgreSQL 14-18 and CockroachDB"
+description = "Run the test suite against every target: PostgreSQL 15-19 and CockroachDB"
 run = "./test.sh all"
 
 [tasks.fmt]

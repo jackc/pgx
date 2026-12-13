@@ -106,7 +106,7 @@ if ENV["PGHOST"] != db_socket || ENV["PGPORT"] != db_port
   MSG
 end
 
-# Which majors this machine can actually serve. PostgreSQL 18 is enabled by default; every other
+# Which majors this machine can actually serve. PostgreSQL 19 is enabled by default; every other
 # target is disabled until a test or `db:start` starts it manually. `dev:all` enables everything
 # whose binaries exist. process-compose expands these values before parsing its config.
 #
@@ -147,7 +147,7 @@ unless skipped.empty?
   skipped.each { |major| puts format("    pg%-5s %s", major, PgBin.install_hint(major)) }
   puts
 end
-puts "  ./test.sh [pg14..pg18|crdb|all]     mise run db:start [target|all]"
+puts "  ./test.sh [pg15..pg19|crdb|all]     mise run db:start [target|all]"
 puts
 
 # exec replaces the process image WITHOUT running Ruby's at_exit or flushing its buffers. When

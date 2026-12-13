@@ -107,10 +107,10 @@ end
 # already-present mirror, with no network fetch or duplicate object store.
 
 # Each entry is one reference repo. `ref` is the branch/tag checked out into the
-# local checkout. PostgreSQL is pinned to REL_18_STABLE to match the devcontainer's
-# default PG18 test target.
+# local checkout. PostgreSQL is pinned to REL_19_STABLE to match the devcontainer's
+# default PG19 test target.
 REFERENCE_REPOS = [
-  { name: "postgres", url: "https://github.com/postgres/postgres.git", ref: "REL_18_STABLE", license: "PostgreSQL License" },
+  { name: "postgres", url: "https://github.com/postgres/postgres.git", ref: "REL_19_STABLE", license: "PostgreSQL License" },
 ].freeze
 
 # Where the canonical bare mirrors live. They are machine-level state, not checkout-level:

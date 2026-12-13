@@ -21,7 +21,8 @@ then
     (
       cd testsetup/oauth_validator_module
       sudo apt-get install -y gcc make libkrb5-dev
-      make && sudo make install
+      pg_config="/usr/lib/postgresql/$PGVERSION/bin/pg_config"
+      make PG_CONFIG="$pg_config" && sudo make PG_CONFIG="$pg_config" install
     )
   fi
 

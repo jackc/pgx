@@ -4,24 +4,24 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-pgx is a PostgreSQL driver and toolkit for Go (`github.com/jackc/pgx/v5`). It provides both a native PostgreSQL interface and a `database/sql` compatible driver. Requires Go 1.25+ and supports PostgreSQL 14+ and CockroachDB.
+pgx is a PostgreSQL driver and toolkit for Go (`github.com/jackc/pgx/v5`). It provides both a native PostgreSQL interface and a `database/sql` compatible driver. Requires Go 1.25+ and supports PostgreSQL 15+ and CockroachDB.
 
 ## Build & Test Commands
 
-Every checkout has its own PostgreSQL 14-18 and CockroachDB instances, supervised by
-process-compose. `mise run dev` starts PostgreSQL 18; tests start other targets on demand and stop
+Every checkout has its own PostgreSQL 15-19 and CockroachDB instances, supervised by
+process-compose. `mise run dev` starts PostgreSQL 19; tests start other targets on demand and stop
 them afterwards unless they were explicitly prewarmed. See DEVELOPMENT.md.
 
 ```bash
-mise run dev                        # start PostgreSQL 18 and the database supervisor
+mise run dev                        # start PostgreSQL 19 and the database supervisor
 mise run dev:all                    # eagerly start every available database
 mise run dev -- -D                  # ... detached; then `mise run dev:wait`, and
                                     # `mise run dev:down` when finished. Agents must do this.
 
-./test.sh                           # Full suite against PostgreSQL 18 (the default target)
+./test.sh                           # Full suite against PostgreSQL 19 (the default target)
 ./test.sh pg16                      # Against PostgreSQL 16
 ./test.sh crdb                      # Against CockroachDB
-./test.sh all                       # Every target (pg14-18 + crdb)
+./test.sh all                       # Every target (pg15-19 + crdb)
 ./test.sh pg16 -run TestConnect     # Trailing arguments are passed to `go test`
 
 go test ./...                       # Also works: mise loads the default target's PGX_TEST_*
@@ -33,7 +33,7 @@ golangci-lint run ./...             # Lint
 mise run dev:ports                  # This checkout's ports and where each server's data lives
 mise run db:start pg16 crdb         # Prewarm targets; tests then leave them running
 mise run db:stop pg16 crdb          # Stop prewarmed targets
-mise run db:psql                    # psql against PostgreSQL 18; `mise run db:psql 16` for another
+mise run db:psql                    # psql against PostgreSQL 19; `mise run db:psql 16` for another
 process-compose process logs pg16   # One server's output
 ```
 
@@ -56,7 +56,7 @@ Contributors who would rather point pgx at a PostgreSQL server they already have
 
 ## Reference Material
 
-`references/` holds read-only reference checkouts used when building pgx — currently the PostgreSQL source tree pinned to `REL_18_STABLE`. It is gitignored and provisioned on demand: bare mirrors are cached at a machine-level path (`/persist/shared/references` in a devcontainer, `~/.local/share/pgx/references` natively; `REFERENCES_MIRROR_DIR` overrides) and lightweight local checkouts are created in `references/` with `rake references:setup`. Each checkout has per-instance Git metadata while borrowing the shared mirror's object store. Related tasks: `rake references:update`, `rake references:status`, `rake references:clean`.
+`references/` holds read-only reference checkouts used when building pgx — currently the PostgreSQL source tree pinned to `REL_19_STABLE`. It is gitignored and provisioned on demand: bare mirrors are cached at a machine-level path (`/persist/shared/references` in a devcontainer, `~/.local/share/pgx/references` natively; `REFERENCES_MIRROR_DIR` overrides) and lightweight local checkouts are created in `references/` with `rake references:setup`. Each checkout has per-instance Git metadata while borrowing the shared mirror's object store. Related tasks: `rake references:update`, `rake references:status`, `rake references:clean`.
 
 - Do not automatically provision or update `references/`.
 - Never run `rake references:setup`, `rake references:update`, or any large download on your own initiative.
@@ -88,4 +88,4 @@ Supporting packages:
 - **Tracer interfaces** — observability via `QueryTracer`, `BatchTracer`, `CopyFromTracer`, `PrepareTracer` on `ConnConfig.Tracer`.
 - **Formatting** — always run `goimports -w .` after making changes to ensure code is properly formatted. CI checks formatting via `gofmt -l -s -w . && git diff --exit-code`. `gofumpt` with extra rules is also enforced via `golangci-lint`.
 - **Linters** — `govet`, `ineffassign`, and `unconvert` only (configured in `.golangci.yml`).
-- **CI matrix** — tests run against Go 1.25/1.26 × PostgreSQL 14-18 + CockroachDB, on Linux and Windows. Race detector enabled on Linux only.
+- **CI matrix** — Linux tests all combinations of Go 1.25–1.27 and PostgreSQL 15–19 or CockroachDB. Windows tests each Go version with PostgreSQL. Race detector enabled on Linux only.

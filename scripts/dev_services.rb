@@ -8,7 +8,7 @@ require_relative "lib/dev_services"
 
 action = ARGV.shift
 unless ["start", "stop"].include?(action)
-  abort "usage: dev_services.rb start|stop [pg14|pg15|pg16|pg17|pg18|crdb|all ...]"
+  abort "usage: dev_services.rb start|stop [pg15|pg16|pg17|pg18|pg19|crdb|all ...]"
 end
 
 begin
