@@ -83,7 +83,7 @@ type Pool struct {
 
 	p                     *puddle.Pool[*connResource]
 	config                *Config
-	beforeConnect         func(context.Context, *pgx.ConnConfig) error
+	connect               func(context.Context) (*pgx.Conn, error)
 	afterConnect          func(context.Context, *pgx.Conn) error
 	prepareConn           func(context.Context, *pgx.Conn) (bool, error)
 	afterRelease          func(*pgx.Conn) bool
@@ -116,10 +116,17 @@ type ShouldPingParams struct {
 	IdleDuration time.Duration
 }
 
-// Config is the configuration struct for creating a pool. It must be created by [ParseConfig] and then it can be
-// modified.
+// Config describes pool inputs and lifecycle settings. Configs passed to
+// [NewWithConfig] must be created by [ParseConfig]. [New2] returns an inspection
+// snapshot through [Pool.Config]; it cannot be used with NewWithConfig.
 type Config struct {
+	// For New2 snapshots, ConnConfig contains captured connection inputs, not
+	// resolved execution settings. Inspect an acquired connection's Config for those.
 	ConnConfig *pgx.ConnConfig
+
+	// New2Options captures the original New2 options, including pointer presence.
+	// It is nil for legacy configs and is ignored by NewWithConfig.
+	New2Options *Options
 
 	// BeforeConnect is called before a new connection is made. It is passed a copy of the underlying [pgx.ConnConfig] and
 	// will not impact any existing open connections.
@@ -205,14 +212,19 @@ type Config struct {
 // Copy returns a deep copy of the config that is safe to use and modify.
 // The only exception is the tls.Config:
 // according to the tls.Config docs it must not be modified after creation.
+// Callback closures and tracer implementations are shared.
 func (c *Config) Copy() *Config {
 	newConfig := new(Config)
 	*newConfig = *c
 	newConfig.ConnConfig = c.ConnConfig.Copy()
+	if c.New2Options != nil {
+		opts := c.New2Options.Copy()
+		newConfig.New2Options = &opts
+	}
 	return newConfig
 }
 
-// ConnString returns the connection string as parsed by pgxpool.ParseConfig into pgxpool.Config.
+// ConnString returns the original string supplied to ParseConfig or New2.
 func (c *Config) ConnString() string { return c.ConnConfig.ConnString() }
 
 // New creates a new Pool. See [ParseConfig] for information on connString format and
@@ -238,6 +250,23 @@ func NewWithConfig(ctx context.Context, config *Config) (*Pool, error) {
 		panic("config must be created by ParseConfig")
 	}
 
+	beforeConnect := config.BeforeConnect
+	factory := func(ctx context.Context) (*pgx.Conn, error) {
+		connConfig := config.ConnConfig.Copy()
+		if connConfig.ConnectTimeout <= 0 {
+			connConfig.ConnectTimeout = 2 * time.Minute
+		}
+		if beforeConnect != nil {
+			if err := beforeConnect(ctx, connConfig); err != nil {
+				return nil, err
+			}
+		}
+		return pgx.ConnectConfig(ctx, connConfig)
+	}
+	return newPool(ctx, config, factory, 0)
+}
+
+func newPool(ctx context.Context, config *Config, factory func(context.Context) (*pgx.Conn, error), connectTimeout time.Duration) (*Pool, error) {
 	prepareConn := config.PrepareConn
 	if prepareConn == nil && config.BeforeAcquire != nil {
 		prepareConn = func(ctx context.Context, conn *pgx.Conn) (bool, error) {
@@ -247,7 +276,7 @@ func NewWithConfig(ctx context.Context, config *Config) (*Pool, error) {
 
 	p := &Pool{
 		config:                config,
-		beforeConnect:         config.BeforeConnect,
+		connect:               factory,
 		afterConnect:          config.AfterConnect,
 		prepareConn:           prepareConn,
 		afterRelease:          config.AfterRelease,
@@ -285,30 +314,25 @@ func NewWithConfig(ctx context.Context, config *Config) (*Pool, error) {
 		&puddle.Config[*connResource]{
 			Constructor: func(ctx context.Context) (*connResource, error) {
 				p.newConnsCount.Add(1)
-				connConfig := p.config.ConnConfig.Copy()
-
-				// Connection will continue in background even if Acquire is canceled. Ensure that a connect won't hang forever.
-				if connConfig.ConnectTimeout <= 0 {
-					connConfig.ConnectTimeout = 2 * time.Minute
+				if connectTimeout > 0 {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, connectTimeout)
+					defer cancel()
 				}
-
-				if p.beforeConnect != nil {
-					if err := p.beforeConnect(ctx, connConfig); err != nil {
-						return nil, err
-					}
-				}
-
-				conn, err := pgx.ConnectConfig(ctx, connConfig)
+				conn, err := p.connect(ctx)
 				if err != nil {
 					return nil, err
 				}
 
 				if p.afterConnect != nil {
 					err = p.afterConnect(ctx, conn)
-					if err != nil {
-						conn.Close(ctx)
-						return nil, err
-					}
+				}
+				if err == nil && connectTimeout > 0 {
+					err = ctx.Err()
+				}
+				if err != nil {
+					conn.Close(ctx)
+					return nil, err
 				}
 
 				jitterSecs := rand.Float64() * config.MaxConnLifetimeJitter.Seconds()
@@ -761,8 +785,13 @@ func (p *Pool) Reset() {
 	p.p.Reset()
 }
 
-// Config returns a copy of config that was used to initialize this [Pool].
-func (p *Pool) Config() *Config { return p.config.Copy() }
+// Config returns an independent copy of the pool inputs and effective lifecycle settings.
+// For New2 pools, ConnString and New2Options can be passed to New2 to create another
+// pool with fresh external inputs. These snapshots cannot be used with NewWithConfig.
+// Callback closures and tracer implementations are shared.
+func (p *Pool) Config() *Config {
+	return p.config.Copy()
+}
 
 // Stat returns a pgxpool.Stat struct with a snapshot of Pool statistics.
 func (p *Pool) Stat() *Stat {

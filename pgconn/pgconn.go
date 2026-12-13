@@ -75,7 +75,10 @@ type NotificationHandler func(*PgConn, *Notification)
 
 // PgConn is a low-level PostgreSQL connection handle. It is not safe for concurrent usage.
 type PgConn struct {
-	conn              net.Conn
+	conn net.Conn
+	// negotiatedTLS retains the TLS session for connection information and SCRAM
+	// channel binding when AfterNetConnect wraps conn and hides its concrete type.
+	negotiatedTLS     *tls.Conn
 	tlsConfig         *tls.Config       // tls.Config that conn was negotiated with; nil if conn is not TLS
 	protocolVersion   uint32            // negotiated protocol version
 	pid               uint32            // backend pid
@@ -89,7 +92,10 @@ type PgConn struct {
 
 	customData map[string]any
 
-	config *Config
+	config         *Config
+	runtime        *connectionRuntime
+	connectionInfo ConnectionInfo
+	clientOptions  map[string]string
 
 	status byte // One of connStatus* constants
 
@@ -182,6 +188,19 @@ func ConnectConfig(ctx context.Context, config *Config) (*PgConn, error) {
 	return pgConn, nil
 }
 
+// splitLookupAddress applies a LookupFunc port override to this address only.
+func splitLookupAddress(addr string, defaultPort uint16) (string, uint16, error) {
+	host, portText, err := net.SplitHostPort(addr)
+	if err != nil {
+		return addr, defaultPort, nil
+	}
+	port, err := strconv.ParseUint(portText, 10, 16)
+	if err != nil {
+		return "", 0, fmt.Errorf("error parsing port (%s) from lookup: %w", portText, err)
+	}
+	return host, uint16(port), nil
+}
+
 // buildConnectOneConfigs resolves hostnames and builds a list of connectOneConfigs to try connecting to. It returns a
 // slice of successfully resolved connectOneConfigs and a slice of errors. It is possible for both slices to contain
 // values if some hosts were successfully resolved and others were not.
@@ -201,16 +220,19 @@ func buildConnectOneConfigs(ctx context.Context, config *Config) ([]*connectOneC
 	var allErrors []error
 
 	for _, fb := range fallbackConfigs {
+		addConfig := func(host string, port uint16) {
+			network, address := NetworkAddress(host, port)
+			configs = append(configs, &connectOneConfig{
+				info: ConnectionInfo{
+					Host: fb.Host, Port: port, Network: network, Address: address,
+					User: config.User, Database: config.Database,
+				},
+				tlsConfig: fb.TLSConfig,
+			})
+		}
 		// skip resolve for unix sockets
 		if isAbsolutePath(fb.Host) {
-			network, address := NetworkAddress(fb.Host, fb.Port)
-			configs = append(configs, &connectOneConfig{
-				network:          network,
-				address:          address,
-				originalHostname: fb.Host,
-				tlsConfig:        fb.TLSConfig,
-			})
-
+			addConfig(fb.Host, fb.Port)
 			continue
 		}
 
@@ -221,28 +243,11 @@ func buildConnectOneConfigs(ctx context.Context, config *Config) ([]*connectOneC
 		}
 
 		for _, ip := range ips {
-			splitIP, splitPort, err := net.SplitHostPort(ip)
-			if err == nil {
-				port, err := strconv.ParseUint(splitPort, 10, 16)
-				if err != nil {
-					return nil, []error{fmt.Errorf("error parsing port (%s) from lookup: %w", splitPort, err)}
-				}
-				network, address := NetworkAddress(splitIP, uint16(port))
-				configs = append(configs, &connectOneConfig{
-					network:          network,
-					address:          address,
-					originalHostname: fb.Host,
-					tlsConfig:        fb.TLSConfig,
-				})
-			} else {
-				network, address := NetworkAddress(ip, fb.Port)
-				configs = append(configs, &connectOneConfig{
-					network:          network,
-					address:          address,
-					originalHostname: fb.Host,
-					tlsConfig:        fb.TLSConfig,
-				})
+			host, port, err := splitLookupAddress(ip, fb.Port)
+			if err != nil {
+				return nil, []error{err}
 			}
+			addConfig(host, port)
 		}
 	}
 
@@ -261,7 +266,7 @@ func connectPreferred(ctx context.Context, config *Config, connectOneConfigs []*
 		// ConnectTimeout restricts the whole connection process.
 		if config.ConnectTimeout != 0 {
 			// create new context first time or when previous host was different
-			if i == 0 || (connectOneConfigs[i].address != connectOneConfigs[i-1].address) {
+			if i == 0 || c.info.Address != connectOneConfigs[i-1].info.Address {
 				var cancel context.CancelFunc
 				ctx, cancel = context.WithTimeout(octx, config.ConnectTimeout)
 				defer cancel()
@@ -326,16 +331,44 @@ func connectPreferred(ctx context.Context, config *Config, connectOneConfigs []*
 func connectOne(ctx context.Context, config *Config, connectConfig *connectOneConfig,
 	ignoreNotPreferredErr bool,
 ) (*PgConn, error) {
+	return connectAttempt(ctx, legacyRuntime(config), connectConfig, ignoreNotPreferredErr, config)
+}
+
+func connectAttempt(ctx context.Context, config *connectionRuntime, connectConfig *connectOneConfig, ignoreNotPreferredErr bool, legacy *Config) (_ *PgConn, resultErr error) {
 	pgConn := new(PgConn)
-	pgConn.config = config
+	pgConn.config = legacy
+	pgConn.runtime = config
+	info := connectConfig.info
+	pgConn.connectionInfo = info
+	phase := "dial"
 	pgConn.cleanupDone = make(chan struct{})
 	pgConn.customData = make(map[string]any)
+	defer func() {
+		if legacy == nil && resultErr != nil && pgConn.status != connStatusClosed {
+			pgConn.status = connStatusClosed
+			if pgConn.conn != nil {
+				pgConn.conn.Close()
+			}
+			if pgConn.slowWriteTimer != nil {
+				pgConn.slowWriteTimer.Stop()
+			}
+			close(pgConn.cleanupDone)
+		}
+	}()
 
 	var err error
 
-	newPerDialConnectError := func(msg string, err error) *perDialConnectError {
+	newPerDialConnectError := func(msg string, err error) error {
+		if legacy == nil {
+			if err == nil {
+				err = errors.New(msg)
+			} else {
+				err = fmt.Errorf("%s: %w", msg, normalizeTimeoutError(ctx, err))
+			}
+			return &ConnectionError{Info: pgConn.ConnectionInfo(), Phase: phase, Err: err}
+		}
 		err = normalizeTimeoutError(ctx, err)
-		e := &perDialConnectError{address: connectConfig.address, originalHostname: connectConfig.originalHostname, err: fmt.Errorf("%s: %w", msg, err)}
+		e := &perDialConnectError{address: info.Address, originalHostname: info.Host, err: fmt.Errorf("%s: %w", msg, err)}
 		return e
 	}
 
@@ -348,14 +381,49 @@ func connectOne(ctx context.Context, config *Config, connectConfig *connectOneCo
 		return nil, newPerDialConnectError("invalid min_protocol_version", err)
 	}
 
-	pgConn.conn, err = config.DialFunc(ctx, connectConfig.network, connectConfig.address)
+	if legacy == nil && ctx.Err() != nil {
+		return nil, newPerDialConnectError("dial error", ctx.Err())
+	}
+	pgConn.conn, err = config.DialFunc(ctx, info.Network, info.Address)
 	if err != nil {
+		if pgConn.conn != nil {
+			pgConn.conn.Close()
+		}
 		return nil, newPerDialConnectError("dial error", err)
+	}
+	if pgConn.conn == nil {
+		return nil, newPerDialConnectError("dial error", errors.New("dialer returned nil connection"))
 	}
 
 	var sslCert *sslCertState
-	if connectConfig.tlsConfig != nil {
-		tlsConfig, state := config.prepareTLSConfigForConnect(connectConfig.tlsConfig)
+	if legacy == nil && connectConfig.tlsConfigFunc != nil {
+		phase = "ssl-request"
+		pgConn.contextWatcher = ctxwatch.NewContextWatcher(&DeadlineContextWatcherHandler{Conn: pgConn.conn})
+		pgConn.contextWatcher.Watch(ctx)
+		load := func(ctx context.Context) (*tls.Config, error) {
+			tlsConfig, err := connectConfig.tlsConfigFunc(ctx)
+			if err != nil {
+				return nil, err
+			}
+			// Retain the material for cancellation without the startup handshake's state.
+			pgConn.tlsConfig = tlsConfig
+			tlsConfig, sslCert = applySSLCertMode(tlsConfig, config.SSLCertMode)
+			return tlsConfig, nil
+		}
+		tlsConn, tlsErr := negotiateTLSWithProvider(ctx, pgConn.conn, load, config.SSLNegotiation, connectConfig.allowPlaintext, &phase)
+		pgConn.contextWatcher.Unwatch()
+		if tlsErr != nil {
+			pgConn.conn.Close()
+			return nil, newPerDialConnectError("TLS", tlsErr)
+		}
+		pgConn.conn = tlsConn
+		if tc, ok := tlsConn.(*tls.Conn); ok {
+			pgConn.negotiatedTLS = tc
+		} else {
+			connectConfig.usedPlaintext = true
+		}
+	} else if connectConfig.tlsConfig != nil {
+		tlsConfig, state := legacy.prepareTLSConfigForConnect(connectConfig.tlsConfig)
 		sslCert = state
 		pgConn.contextWatcher = ctxwatch.NewContextWatcher(&DeadlineContextWatcherHandler{Conn: pgConn.conn})
 		pgConn.contextWatcher.Watch(ctx)
@@ -376,13 +444,28 @@ func connectOne(ctx context.Context, config *Config, connectConfig *connectOneCo
 
 		pgConn.conn = tlsConn
 		pgConn.tlsConfig = connectConfig.tlsConfig
+		pgConn.negotiatedTLS, _ = tlsConn.(*tls.Conn)
 	}
 
 	if config.AfterNetConnect != nil {
-		pgConn.conn, err = config.AfterNetConnect(ctx, config, pgConn.conn)
+		phase = "after-net-connect"
+		wrapped, wrapErr := config.AfterNetConnect(ctx, pgConn.conn)
+		err = wrapErr
 		if err != nil {
 			pgConn.conn.Close()
 			return nil, newPerDialConnectError("AfterNetConnect failed", err)
+		}
+		if wrapped == nil {
+			pgConn.conn.Close()
+			return nil, newPerDialConnectError("AfterNetConnect failed", errors.New("nil connection"))
+		}
+		pgConn.conn = wrapped
+		if legacy != nil {
+			// Legacy startup and authentication used the Config as modified by AfterNetConnect.
+			config = legacyRuntime(legacy)
+			pgConn.runtime = config
+			pgConn.connectionInfo.User = config.User
+			pgConn.connectionInfo.Database = config.Database
 		}
 	}
 
@@ -412,6 +495,7 @@ func connectOne(ctx context.Context, config *Config, connectConfig *connectOneCo
 		pgConn.frontend.SetMaxBodyLen(config.MaxProtocolMessageBodyLen)
 	}
 
+	phase = "startup"
 	startupMsg := pgproto3.StartupMessage{
 		ProtocolVersion: maxProtocolVersion,
 		Parameters:      make(map[string]string),
@@ -449,11 +533,22 @@ func connectOne(ctx context.Context, config *Config, connectConfig *connectOneCo
 	}
 	clientFinishedAuth := false
 	authenticationAccepted := false
+	// The authentication helpers read part of the startup stream themselves.
+	// A server ErrorResponse has the same retry rules as one read below.
+	// Keep local failures (including wrapped provider errors) terminal.
+	authFailure := func(msg string, err error) (*PgConn, error) {
+		pgConn.conn.Close()
+		if _, serverError := err.(*PgError); !serverError && !authenticationAccepted {
+			phase = "authentication"
+		}
+		return nil, newPerDialConnectError(msg, err)
+	}
 	channelBound := false
 	channelBindingFail := func() (*PgConn, error) {
 		pgConn.conn.Close()
 		return nil, newPerDialConnectError("channel binding check failed", errors.New("channel binding required but server did not authenticate using channel binding"))
 	}
+	protocolNegotiated := false
 
 	for {
 		msg, err := pgConn.receiveMessage()
@@ -492,11 +587,12 @@ func connectOne(ctx context.Context, config *Config, connectConfig *connectOneCo
 				return requireAuthFail(requireAuthPolicy.check(authMethodNone))
 			}
 			authenticationAccepted = true
+			phase = "authenticated"
 		case *pgproto3.AuthenticationCleartextPassword:
 			if err := requireAuthPolicy.check(authMethodPassword); err != nil {
 				return requireAuthFail(err)
 			}
-			err = pgConn.txPasswordMessage(pgConn.config.Password)
+			err = pgConn.txPasswordMessage(pgConn.runtime.Password)
 			if err != nil {
 				pgConn.conn.Close()
 				return nil, newPerDialConnectError("failed to write password message", err)
@@ -506,7 +602,7 @@ func connectOne(ctx context.Context, config *Config, connectConfig *connectOneCo
 			if err := requireAuthPolicy.check(authMethodMD5); err != nil {
 				return requireAuthFail(err)
 			}
-			digestedPassword := "md5" + hexMD5(hexMD5(pgConn.config.Password+pgConn.config.User)+string(msg.Salt[:]))
+			digestedPassword := "md5" + hexMD5(hexMD5(pgConn.runtime.Password+pgConn.runtime.User)+string(msg.Salt[:]))
 			err = pgConn.txPasswordMessage(digestedPassword)
 			if err != nil {
 				pgConn.conn.Close()
@@ -517,7 +613,7 @@ func connectOne(ctx context.Context, config *Config, connectConfig *connectOneCo
 			// Check if OAUTHBEARER is supported
 			serverSupportsOAuthBearer := slices.Contains(msg.AuthMechanisms, "OAUTHBEARER")
 
-			if serverSupportsOAuthBearer && pgConn.config.OAuthTokenProvider != nil {
+			if serverSupportsOAuthBearer && pgConn.runtime.OAuthTokenProvider != nil {
 				if config.ChannelBinding == "require" {
 					return channelBindingFail()
 				}
@@ -532,8 +628,7 @@ func connectOne(ctx context.Context, config *Config, connectConfig *connectOneCo
 				channelBound, err = pgConn.scramAuth(msg.AuthMechanisms)
 			}
 			if err != nil {
-				pgConn.conn.Close()
-				return nil, newPerDialConnectError("failed SASL auth", err)
+				return authFailure("failed SASL auth", err)
 			}
 			clientFinishedAuth = true
 		case *pgproto3.AuthenticationGSS:
@@ -542,8 +637,7 @@ func connectOne(ctx context.Context, config *Config, connectConfig *connectOneCo
 			}
 			err = pgConn.gssAuth()
 			if err != nil {
-				pgConn.conn.Close()
-				return nil, newPerDialConnectError("failed GSS auth", err)
+				return authFailure("failed GSS auth", err)
 			}
 			clientFinishedAuth = true
 		case *pgproto3.ReadyForQuery:
@@ -579,10 +673,15 @@ func connectOne(ctx context.Context, config *Config, connectConfig *connectOneCo
 				}
 			}
 			return pgConn, nil
-		case *pgproto3.ParameterStatus, *pgproto3.NoticeResponse:
+		case *pgproto3.ParameterStatus, *pgproto3.NoticeResponse, *pgproto3.NotificationResponse:
 			// handled by ReceiveMessage
 		case *pgproto3.NegotiateProtocolVersion:
 			serverVersion := msg.NewestMinorProtocol
+			if legacy == nil && (protocolNegotiated || authenticationAccepted || serverVersion >= maxProtocolVersion || len(msg.UnrecognizedOptions) > 0) {
+				pgConn.conn.Close()
+				return nil, newPerDialConnectError("protocol", errors.New("invalid protocol negotiation"))
+			}
+			protocolNegotiated = true
 			if serverVersion < minProtocolVersion {
 				pgConn.conn.Close()
 				return nil, newPerDialConnectError("server protocol version too low", nil)
@@ -748,7 +847,7 @@ func (pgConn *PgConn) receiveMessage() (pgproto3.BackendMessage, error) {
 		pgConn.parameterStatuses[msg.Name] = msg.Value
 	case *pgproto3.ErrorResponse:
 		err := ErrorResponseToPgError(msg)
-		if pgConn.config.OnPgError != nil && !pgConn.config.OnPgError(pgConn, err) {
+		if pgConn.runtime.OnPgError != nil && !pgConn.runtime.OnPgError(pgConn, err) {
 			// The callback may have already closed the connection.
 			if pgConn.status == connStatusClosed {
 				return nil, err
@@ -759,12 +858,12 @@ func (pgConn *PgConn) receiveMessage() (pgproto3.BackendMessage, error) {
 			return nil, err
 		}
 	case *pgproto3.NoticeResponse:
-		if pgConn.config.OnNotice != nil {
-			pgConn.config.OnNotice(pgConn, noticeResponseToNotice(msg))
+		if pgConn.runtime.OnNotice != nil {
+			pgConn.runtime.OnNotice(pgConn, noticeResponseToNotice(msg))
 		}
 	case *pgproto3.NotificationResponse:
-		if pgConn.config.OnNotification != nil {
-			pgConn.config.OnNotification(pgConn, &Notification{PID: msg.PID, Channel: msg.Channel, Payload: msg.Payload})
+		if pgConn.runtime.OnNotification != nil {
+			pgConn.runtime.OnNotification(pgConn, &Notification{PID: msg.PID, Channel: msg.Channel, Payload: msg.Payload})
 		}
 	}
 
@@ -853,6 +952,16 @@ func (pgConn *PgConn) asyncClose() {
 	if pgConn.status == connStatusClosed {
 		return
 	}
+	// Connection establishment owns its failed sockets synchronously. A startup
+	// error must not launch a detached cancel connection or consume another
+	// scheduled endpoint before the scheduler decides what to do next.
+	if pgConn.config == nil && pgConn.status == connStatusConnecting {
+		pgConn.status = connStatusClosed
+		pgConn.conn.Close()
+		close(pgConn.cleanupDone)
+		return
+	}
+
 	// A server that did not send BackendKeyData gave pgx no key to cancel with.
 	// See https://github.com/jackc/pgx/issues/2726
 	sendCancelRequest := pgConn.status != connStatusConnecting && len(pgConn.secretKey) != 0
@@ -1197,19 +1306,22 @@ func (pgConn *PgConn) CancelRequest(ctx context.Context) error {
 		// for unix sockets, RemoteAddr() calls getpeername() which returns the name the
 		// server passed to bind(). For Postgres, this is always a relative path "./.s.PGSQL.5432"
 		// so connecting to it will fail. Fall back to the config's value
-		serverNetwork, serverAddress = NetworkAddress(pgConn.config.Host, pgConn.config.Port)
+		serverNetwork, serverAddress = NetworkAddress(pgConn.runtime.Host, pgConn.runtime.Port)
 	} else {
 		serverNetwork, serverAddress = serverAddr.Network(), serverAddr.String()
 	}
-	cancelConn, err := pgConn.config.DialFunc(ctx, serverNetwork, serverAddress)
+	if pgConn.config == nil {
+		serverNetwork, serverAddress = pgConn.connectionInfo.Network, pgConn.connectionInfo.Address
+	}
+	cancelConn, err := pgConn.runtime.DialFunc(ctx, serverNetwork, serverAddress)
 	if err != nil {
 		// In case of unix sockets, RemoteAddr() returns only the file part of the path. If the
 		// first connect failed, try the config.
 		if serverAddr.Network() != "unix" {
 			return err
 		}
-		serverNetwork, serverAddr := NetworkAddress(pgConn.config.Host, pgConn.config.Port)
-		cancelConn, err = pgConn.config.DialFunc(ctx, serverNetwork, serverAddr)
+		serverNetwork, serverAddr := NetworkAddress(pgConn.runtime.Host, pgConn.runtime.Port)
+		cancelConn, err = pgConn.runtime.DialFunc(ctx, serverNetwork, serverAddr)
 		if err != nil {
 			return err
 		}
@@ -1229,11 +1341,21 @@ func (pgConn *PgConn) CancelRequest(ctx context.Context) error {
 	// plaintext (e.g. unix sockets or sslmode=disable).
 	if pgConn.tlsConfig != nil {
 		// Cancel requests have no AuthenticationOk, so only the prepared TLS config is needed.
-		tlsConfig, _ := pgConn.config.prepareTLSConfigForConnect(pgConn.tlsConfig)
+		tlsConfig := pgConn.tlsConfig
+		if pgConn.config != nil {
+			tlsConfig, _ = pgConn.config.prepareTLSConfigForConnect(tlsConfig)
+		}
 		var tlsCancelConn net.Conn
-		if pgConn.config.SSLNegotiation == "direct" {
+		switch {
+		case pgConn.config == nil:
+			phase := "ssl-request"
+			tlsCancelConn, err = negotiateTLS(ctx, cancelConn, tlsConfig, pgConn.runtime.SSLNegotiation, false, &phase)
+			if err != nil {
+				return fmt.Errorf("TLS cancellation: %w", err)
+			}
+		case pgConn.runtime.SSLNegotiation == "direct":
 			tlsCancelConn = tls.Client(cancelConn, tlsConfig)
-		} else {
+		default:
 			tlsCancelConn, err = startTLS(cancelConn, tlsConfig)
 			if err != nil {
 				return fmt.Errorf("tls error on cancel connection: %w", err)
@@ -2341,6 +2463,10 @@ type HijackedConn struct {
 	Frontend          *pgproto3.Frontend
 	Config            *Config
 	CustomData        map[string]any
+	runtime           *connectionRuntime
+	info              ConnectionInfo
+	clientOptions     map[string]string
+	negotiatedTLS     *tls.Conn
 }
 
 // Hijack extracts the internal connection data. pgConn must be in an idle state. SyncConn should be called immediately
@@ -2359,6 +2485,7 @@ func (pgConn *PgConn) Hijack() (*HijackedConn, error) {
 		Conn:              pgConn.conn,
 		TLSConfig:         pgConn.tlsConfig,
 		ProtocolVersion:   pgConn.protocolVersion,
+		negotiatedTLS:     pgConn.negotiatedTLS,
 		PID:               pgConn.pid,
 		SecretKey:         pgConn.secretKey,
 		ParameterStatuses: pgConn.parameterStatuses,
@@ -2366,19 +2493,29 @@ func (pgConn *PgConn) Hijack() (*HijackedConn, error) {
 		Frontend:          pgConn.frontend,
 		Config:            pgConn.config,
 		CustomData:        pgConn.customData,
+		runtime:           pgConn.runtime, info: pgConn.connectionInfo, clientOptions: pgConn.clientOptions,
 	}, nil
 }
 
 // Construct created a PgConn from an already established connection to a PostgreSQL server. This is the inverse of
 // PgConn.Hijack. The connection must be in an idle state.
 //
-// hc.Frontend is replaced by a new pgproto3.Frontend built by hc.Config.BuildFrontend.
+// hc.Frontend is replaced using the retained frontend factory. Legacy hijacks
+// use hc.Config.BuildFrontend; Connect2 hijacks preserve opaque runtime state.
 //
 // Due to the necessary exposure of internal implementation details, it is not covered by the semantic versioning
 // compatibility.
 func Construct(hc *HijackedConn) (*PgConn, error) {
+	runtime := hc.runtime
+	if hc.Config != nil {
+		runtime = legacyRuntime(hc.Config)
+	}
+	if runtime == nil {
+		return nil, errors.New("missing connection runtime")
+	}
 	pgConn := &PgConn{
 		conn:              hc.Conn,
+		negotiatedTLS:     hc.negotiatedTLS,
 		tlsConfig:         hc.TLSConfig,
 		protocolVersion:   hc.ProtocolVersion,
 		pid:               hc.PID,
@@ -2387,14 +2524,18 @@ func Construct(hc *HijackedConn) (*PgConn, error) {
 		txStatus:          hc.TxStatus,
 		frontend:          hc.Frontend,
 		config:            hc.Config,
-		customData:        hc.CustomData,
+		runtime:           runtime, connectionInfo: hc.info, clientOptions: hc.clientOptions,
+		customData: hc.CustomData,
 
 		status: connStatusIdle,
 
 		cleanupDone: make(chan struct{}),
 	}
 
-	pgConn.contextWatcher = ctxwatch.NewContextWatcher(hc.Config.BuildContextWatcherHandler(pgConn))
+	if pgConn.negotiatedTLS == nil {
+		pgConn.negotiatedTLS, _ = hc.Conn.(*tls.Conn)
+	}
+	pgConn.contextWatcher = ctxwatch.NewContextWatcher(runtime.BuildContextWatcherHandler(pgConn))
 	pgConn.bgReader = bgreader.New(pgConn.conn)
 	pgConn.slowWriteTimer = time.AfterFunc(time.Duration(math.MaxInt64),
 		func() {
@@ -2404,9 +2545,9 @@ func Construct(hc *HijackedConn) (*PgConn, error) {
 	)
 	pgConn.slowWriteTimer.Stop()
 	pgConn.bgReaderStarted = make(chan struct{})
-	pgConn.frontend = hc.Config.BuildFrontend(pgConn.bgReader, pgConn.conn)
-	if hc.Config.MaxProtocolMessageBodyLen > 0 {
-		pgConn.frontend.SetMaxBodyLen(hc.Config.MaxProtocolMessageBodyLen)
+	pgConn.frontend = runtime.BuildFrontend(pgConn.bgReader, pgConn.conn)
+	if runtime.MaxProtocolMessageBodyLen > 0 {
+		pgConn.frontend.SetMaxBodyLen(runtime.MaxProtocolMessageBodyLen)
 	}
 
 	return pgConn, nil

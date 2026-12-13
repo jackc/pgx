@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -364,6 +365,34 @@ func (tl *TraceLog) TraceConnectEnd(ctx context.Context, data pgx.TraceConnectEn
 
 	endTime := time.Now()
 	interval := endTime.Sub(connectData.startTime)
+
+	if connectData.connConfig.Connect2Options != nil {
+		fields := map[string]any{tl.Config.TimeKey: interval}
+		level := LogLevelInfo
+		if data.Err != nil {
+			level = LogLevelError
+			fields["err"] = data.Err
+		}
+		var info pgconn.ConnectionInfo
+		if data.Conn != nil {
+			info = data.Conn.PgConn().ConnectionInfo()
+		} else {
+			var ce *pgconn.ConnectionError
+			if errors.As(data.Err, &ce) {
+				info = ce.Info
+			}
+		}
+		if info.Address != "" {
+			fields["host"] = info.Host
+			fields["port"] = info.Port
+			fields["database"] = info.Database
+			fields["address"] = info.Address
+		}
+		if tl.shouldLog(level) {
+			tl.Logger.Log(ctx, level, "Connect", fields)
+		}
+		return
+	}
 
 	if data.Err != nil {
 		if tl.shouldLog(LogLevelError) {
