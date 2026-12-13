@@ -173,208 +173,284 @@ func (s *connectSettings) defaultDialer() *net.Dialer {
 	return d
 }
 
+// A scheduler owns the state shared across all attempts of one Connect2 call.
+type connectScheduler struct {
+	*connectSettings
+	dial     DialFunc
+	lookup   LookupFunc
+	rng      *mathrand.Rand
+	failures []error
+}
+
+type retryAction uint8
+
+const (
+	stopConnecting retryAction = iota
+	retryTransport
+	nextAddress
+	nextHost
+)
+
+// Each loop handles its own retry action and passes other results up.
+type connectResult struct {
+	conn  *PgConn
+	err   error
+	retry retryAction
+}
+
 func (s *connectSettings) connect(ctx context.Context) (*PgConn, error) {
-	opts, v := s.options, s.values
-	dial := opts.DialFunc
-	if dial == nil {
-		dial = s.defaultDialer().DialContext
+	scheduler := connectScheduler{
+		connectSettings: s,
+		dial:            s.options.DialFunc,
+		lookup:          s.options.LookupFunc,
+		rng:             s.random,
 	}
-	lookup := opts.LookupFunc
-	if lookup == nil {
-		lookup = makeDefaultResolver().LookupHost
+	if scheduler.dial == nil {
+		scheduler.dial = s.defaultDialer().DialContext
 	}
-	rng := s.random
-	if rng == nil {
-		var seed [32]byte
-		_, _ = rand.Read(seed[:])
-		rng = mathrand.New(mathrand.NewChaCha8(seed))
+	if scheduler.lookup == nil {
+		scheduler.lookup = makeDefaultResolver().LookupHost
 	}
+
+	// Keep the shuffled order and per-host passwords across preference passes.
 	hosts := slices.Clone(s.hosts)
-	if v["load_balance_hosts"] == "random" {
-		rng.Shuffle(len(hosts), func(i, j int) { hosts[i], hosts[j] = hosts[j], hosts[i] })
+	if s.values["load_balance_hosts"] == "random" {
+		if scheduler.rng == nil {
+			var seed [32]byte
+			_, _ = rand.Read(seed[:])
+			scheduler.rng = mathrand.New(mathrand.NewChaCha8(seed))
+		}
+		scheduler.rng.Shuffle(len(hosts), func(i, j int) { hosts[i], hosts[j] = hosts[j], hosts[i] })
 	}
 	passes := 1
-	if v["target_session_attrs"] == "prefer-standby" {
+	if s.values["target_session_attrs"] == "prefer-standby" {
 		passes = 2
 	}
-	var failures []error
-	for pass := 0; pass < passes; pass++ {
-	hostLoop:
-		for hi := range hosts {
-			h := &hosts[hi]
+	for pass := range passes {
+		for i := range hosts {
 			if err := ctx.Err(); err != nil {
-				return nil, errors.Join(append(failures, err)...)
+				return nil, errors.Join(append(scheduler.failures, err)...)
 			}
-			hostInfo := ConnectionInfo{Host: h.name, Port: h.port, User: v["user"], Database: v["database"]}
-			addresses := []string{h.address}
-			network := "tcp"
-			if h.address == "" {
-				switch {
-				case isAbsolutePath(h.name) || strings.HasPrefix(h.name, "@"):
-					network = "unix"
-					addresses = []string{h.name + "/.s.PGSQL." + strconv.Itoa(int(h.port))}
-				case net.ParseIP(h.name) != nil:
-					addresses = []string{h.name}
-				default:
-					var err error
-					addresses, err = lookup(ctx, h.name)
-					if err != nil {
-						failures = append(failures, &ConnectionError{Info: hostInfo, Phase: "resolve", Err: err})
-						continue
-					}
-				}
-			}
-			if len(addresses) == 0 {
-				failures = append(failures, &ConnectionError{Info: hostInfo, Phase: "resolve", Err: errors.New("resolver returned no addresses")})
-				continue
-			}
-			if v["load_balance_hosts"] == "random" {
-				addresses = slices.Clone(addresses)
-				rng.Shuffle(len(addresses), func(i, j int) { addresses[i], addresses[j] = addresses[j], addresses[i] })
-			}
-			password := h.password
-			if opts.PasswordProvider != nil && !h.passwordProvided {
-				var err error
-				password, err = opts.PasswordProvider(ctx, hostInfo)
-				if err != nil {
-					return nil, &ConnectionError{Info: hostInfo, Phase: "credentials", Err: err}
-				}
-				h.password = password
-				h.passwordProvided = true
-			}
-			for _, address := range addresses {
-				info := hostInfo
-				info.Network, info.Address = network, address
-				if network == "tcp" {
-					ip, port, err := splitLookupAddress(address, h.port)
-					if err != nil {
-						failures = append(failures, &ConnectionError{Info: info, Phase: "resolve", Err: err})
-						continue
-					}
-					info.Port = port
-					info.Address = net.JoinHostPort(ip, strconv.Itoa(int(port)))
-				}
-				attemptCtx := ctx
-				cancel := func() {}
-				if s.timeout > 0 {
-					attemptCtx, cancel = context.WithTimeout(ctx, s.timeout)
-				}
-				transports := []bool{false}
-				if network != "unix" {
-					switch v["sslmode"] {
-					case "allow":
-						transports = []bool{false, true}
-					case "prefer":
-						transports = []bool{true, false}
-					case "disable":
-					default:
-						transports = []bool{true}
-					}
-				}
-				for ti, encrypted := range transports {
-					r := s.runtime(*h, password, dial)
-					c := &connectOneConfig{info: info, allowPlaintext: v["sslmode"] == "prefer"}
-
-					if encrypted {
-						c.tlsConfigFunc = func(ctx context.Context) (*tls.Config, error) {
-							return s.tlsConfig(ctx, info)
-						}
-					}
-
-					if opts.AfterNetConnect != nil {
-						r.AfterNetConnect = func(ctx context.Context, conn net.Conn) (net.Conn, error) {
-							i := info
-							if tc, ok := conn.(*tls.Conn); ok {
-								i.TLS = tlsConnectionState(tc)
-							}
-							return opts.AfterNetConnect(ctx, i, conn)
-						}
-					}
-					conn, err := connectAttempt(attemptCtx, r, c, false, nil)
-					if err == nil {
-						conn.clientOptions = maps.Clone(s.clientOptions)
-						if err = s.validateTarget(attemptCtx, conn, pass); err != nil {
-							conn.Close(attemptCtx)
-							cancel()
-							failures = append(failures, &ConnectionError{Info: conn.ConnectionInfo(), Phase: "target", Err: err})
-							continue hostLoop
-						}
-						if opts.ValidateConnect != nil {
-							err = opts.ValidateConnect(attemptCtx, conn, conn.ConnectionInfo())
-							if err != nil {
-								conn.Close(attemptCtx)
-								cancel()
-								e := &ConnectionError{Info: conn.ConnectionInfo(), Phase: "validate", Err: err}
-								if errors.Is(err, ErrAbortConnect) {
-									return nil, e
-								}
-								failures = append(failures, e)
-								continue hostLoop
-							}
-						}
-						// AfterConnect runs only for the selected connection and aborts on error.
-						if opts.AfterConnect != nil {
-							err = opts.AfterConnect(attemptCtx, conn)
-						}
-						if err == nil {
-							err = attemptCtx.Err()
-						}
-						if err == nil && (conn.IsClosed() || conn.IsBusy()) {
-							err = errors.New("connection hook left connection closed or busy")
-						}
-						if err != nil {
-							conn.Close(attemptCtx)
-							cancel()
-							return nil, &ConnectionError{Info: conn.ConnectionInfo(), Phase: "after-connect", Err: err}
-						}
-						conn.runtime.Password = ""
-						conn.runtime.OAuthTokenProvider = nil
-						conn.runtime.RuntimeParams = nil
-						conn.runtime.AfterNetConnect = nil
-						cancel()
-						return conn, nil
-					}
-					failures = append(failures, err)
-					if ctx.Err() != nil {
-						cancel()
-						return nil, errors.Join(append(failures, ctx.Err())...)
-					}
-					if attemptCtx.Err() != nil {
-						break
-					}
-					var ce *ConnectionError
-					errors.As(err, &ce)
-					var pe *PgError
-					errors.As(err, &pe)
-					if ce != nil && ce.Phase == "startup" && pe != nil && pe.Code == "57P03" {
-						cancel()
-						continue hostLoop
-					}
-					if ce != nil && (ce.Phase == "tls-handshake" || (ce.Phase == "startup" && pe != nil)) && !c.usedPlaintext && ti+1 < len(transports) {
-						continue
-					}
-					// Dial failures advance addresses. Protocol/authentication failures stop.
-					if ce != nil && ce.Phase == "dial" {
-						break
-					}
-					cancel()
-					return nil, errors.Join(failures...)
-				}
-				cancel()
+			result := scheduler.connectHost(ctx, &hosts[i], pass)
+			if result.retry != nextHost {
+				return result.conn, result.err
 			}
 		}
 	}
-	return nil, errors.Join(failures...)
+	return nil, errors.Join(scheduler.failures...)
 }
 
-func (s *connectSettings) runtime(h logicalHost, password string, dial DialFunc) *connectionRuntime {
+func (s *connectScheduler) connectHost(ctx context.Context, h *logicalHost, pass int) connectResult {
+	info := ConnectionInfo{Host: h.name, Port: h.port, User: s.values["user"], Database: s.values["database"]}
+	network, addresses, err := s.resolveHost(ctx, h)
+	if err != nil {
+		s.failures = append(s.failures, &ConnectionError{Info: info, Phase: "resolve", Err: err})
+		return connectResult{retry: nextHost}
+	}
+	if s.values["load_balance_hosts"] == "random" {
+		addresses = slices.Clone(addresses)
+		s.rng.Shuffle(len(addresses), func(i, j int) { addresses[i], addresses[j] = addresses[j], addresses[i] })
+	}
+	if s.options.PasswordProvider != nil && !h.passwordProvided {
+		password, err := s.options.PasswordProvider(ctx, info)
+		if err != nil {
+			return connectResult{err: &ConnectionError{Info: info, Phase: "credentials", Err: err}}
+		}
+		h.password = password
+		h.passwordProvided = true
+	}
+
+	info.Network = network
+	for _, address := range addresses {
+		info.Address = address
+		result := s.connectAddress(ctx, h, info, pass)
+		if result.retry != nextAddress {
+			return result
+		}
+	}
+	return connectResult{retry: nextHost}
+}
+
+func (s *connectScheduler) resolveHost(ctx context.Context, h *logicalHost) (network string, addresses []string, err error) {
+	switch {
+	case h.address != "":
+		return "tcp", []string{h.address}, nil
+	case isAbsolutePath(h.name) || strings.HasPrefix(h.name, "@"):
+		return "unix", []string{h.name + "/.s.PGSQL." + strconv.Itoa(int(h.port))}, nil
+	case net.ParseIP(h.name) != nil:
+		return "tcp", []string{h.name}, nil
+	}
+	addresses, err = s.lookup(ctx, h.name)
+	if err == nil && len(addresses) == 0 {
+		err = errors.New("resolver returned no addresses")
+	}
+	return "tcp", addresses, err
+}
+
+func (s *connectScheduler) connectAddress(ctx context.Context, h *logicalHost, info ConnectionInfo, pass int) connectResult {
+	if info.Network == "tcp" {
+		ip, port, err := splitLookupAddress(info.Address, h.port)
+		if err != nil {
+			s.failures = append(s.failures, &ConnectionError{Info: info, Phase: "resolve", Err: err})
+			return connectResult{retry: nextAddress}
+		}
+		info.Port = port
+		info.Address = net.JoinHostPort(ip, strconv.Itoa(int(port)))
+	}
+
+	// All transport alternatives at this address share one deadline.
+	attemptCtx := ctx
+	if s.timeout > 0 {
+		var cancel context.CancelFunc
+		attemptCtx, cancel = context.WithTimeout(ctx, s.timeout)
+		defer cancel()
+	}
+	for _, transport := range s.transports(info.Network) {
+		conn, usedPlaintext, err := s.connectTransport(attemptCtx, h, info, transport)
+		if err == nil {
+			return s.finishConnect(attemptCtx, conn, pass)
+		}
+		s.failures = append(s.failures, err)
+		if err := ctx.Err(); err != nil {
+			return connectResult{err: errors.Join(append(s.failures, err)...)}
+		}
+		if attemptCtx.Err() != nil {
+			return connectResult{retry: nextAddress}
+		}
+
+		action := retryAfterFailure(err, usedPlaintext)
+		if action == stopConnecting {
+			break
+		}
+		if action != retryTransport {
+			return connectResult{retry: action}
+		}
+	}
+	// Exhausting a transport fallback is terminal, even with more addresses.
+	return connectResult{err: errors.Join(s.failures...)}
+}
+
+type transportMode uint8
+
+const (
+	plainTransport transportMode = iota
+	tlsTransport
+)
+
+func (s *connectSettings) transports(network string) []transportMode {
+	if network == "unix" {
+		return []transportMode{plainTransport}
+	}
+	switch s.values["sslmode"] {
+	case "disable":
+		return []transportMode{plainTransport}
+	case "allow":
+		return []transportMode{plainTransport, tlsTransport}
+	case "prefer":
+		return []transportMode{tlsTransport, plainTransport}
+	default:
+		return []transportMode{tlsTransport}
+	}
+}
+
+func retryAfterFailure(err error, usedPlaintext bool) retryAction {
+	var ce *ConnectionError
+	if !errors.As(err, &ce) {
+		return stopConnecting
+	}
+	switch ce.Phase {
+	case "dial":
+		return nextAddress
+	case "startup":
+		var pe *PgError
+		if !errors.As(err, &pe) {
+			return stopConnecting
+		}
+		if pe.Code == "57P03" {
+			return nextHost
+		}
+	case "tls-handshake":
+		// Like a startup rejection, this may allow a transport fallback.
+	default:
+		return stopConnecting
+	}
+	// A rejected SSLRequest may already have fallen back on the same socket.
+	if usedPlaintext {
+		return stopConnecting
+	}
+	return retryTransport
+}
+
+func (s *connectScheduler) connectTransport(ctx context.Context, h *logicalHost, info ConnectionInfo, transport transportMode) (conn *PgConn, usedPlaintext bool, err error) {
+	r := s.runtime(*h, s.dial)
+	c := &connectOneConfig{info: info, allowPlaintext: s.values["sslmode"] == "prefer"}
+	if transport == tlsTransport {
+		c.tlsConfigFunc = func(ctx context.Context) (*tls.Config, error) {
+			return s.tlsConfig(ctx, info)
+		}
+	}
+	if hook := s.options.AfterNetConnect; hook != nil {
+		r.AfterNetConnect = func(ctx context.Context, conn net.Conn) (net.Conn, error) {
+			i := info
+			if tc, ok := conn.(*tls.Conn); ok {
+				i.TLS = tlsConnectionState(tc)
+			}
+			return hook(ctx, i, conn)
+		}
+	}
+	conn, err = connectAttempt(ctx, r, c, false, nil)
+	return conn, c.usedPlaintext, err
+}
+
+func (s *connectScheduler) finishConnect(ctx context.Context, conn *PgConn, pass int) connectResult {
+	conn.clientOptions = maps.Clone(s.clientOptions)
+	if err := s.validateTarget(ctx, conn, pass); err != nil {
+		conn.Close(ctx)
+		s.failures = append(s.failures, &ConnectionError{Info: conn.ConnectionInfo(), Phase: "target", Err: err})
+		return connectResult{retry: nextHost}
+	}
+	if validate := s.options.ValidateConnect; validate != nil {
+		if err := validate(ctx, conn, conn.ConnectionInfo()); err != nil {
+			conn.Close(ctx)
+			e := &ConnectionError{Info: conn.ConnectionInfo(), Phase: "validate", Err: err}
+			if errors.Is(err, ErrAbortConnect) {
+				return connectResult{err: e}
+			}
+			s.failures = append(s.failures, e)
+			return connectResult{retry: nextHost}
+		}
+	}
+
+	// AfterConnect runs only for the selected connection and aborts on error.
+	var err error
+	if s.options.AfterConnect != nil {
+		err = s.options.AfterConnect(ctx, conn)
+	}
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err == nil && (conn.IsClosed() || conn.IsBusy()) {
+		err = errors.New("connection hook left connection closed or busy")
+	}
+	if err != nil {
+		conn.Close(ctx)
+		return connectResult{err: &ConnectionError{Info: conn.ConnectionInfo(), Phase: "after-connect", Err: err}}
+	}
+	conn.runtime.Password = ""
+	conn.runtime.OAuthTokenProvider = nil
+	conn.runtime.RuntimeParams = nil
+	conn.runtime.AfterNetConnect = nil
+	return connectResult{conn: conn}
+}
+
+func (s *connectSettings) runtime(h logicalHost, dial DialFunc) *connectionRuntime {
 	o, v := s.options, s.values
 	r := &connectionRuntime{
 		Host:                       h.name,
 		Port:                       h.port,
 		User:                       v["user"],
 		Database:                   v["database"],
-		Password:                   password,
+		Password:                   h.password,
 		DialFunc:                   dial,
 		BuildFrontend:              o.BuildFrontend,
 		BuildContextWatcherHandler: o.BuildContextWatcherHandler,
