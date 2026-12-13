@@ -104,7 +104,7 @@ service supplies a higher-priority value.
 | Setting | Environment variables that reject empty values |
 | --- | --- |
 | TLS | `PGSSLMODE`, `PGSSLCERTMODE`, `PGSSLNEGOTIATION`, `PGSSLCOMPRESSION` |
-| Authentication and GSS encryption | `PGCHANNELBINDING`, `PGGSSENCMODE` |
+| Authentication and GSS | `PGCHANNELBINDING`, `PGGSSENCMODE`, `PGGSSDELEGATION` |
 | Host selection | `PGTARGETSESSIONATTRS`, `PGLOADBALANCEHOSTS` |
 | PostgreSQL protocol versions | `PGMINPROTOCOLVERSION`, `PGMAXPROTOCOLVERSION` |
 
@@ -112,6 +112,12 @@ Legacy pgx also rejects an empty `PGSSLCERTMODE` and ignores the other blank
 variables in the table. The TLS version limits `PGSSLMINPROTOCOLVERSION` and
 `PGSSLMAXPROTOCOLVERSION` accept empty values. Empty port positions select
 the default port and an empty database name defaults to the user.
+
+`Connect2` reads an explicit set of environment variables. For example,
+`PGKRBSRVNAME` sets `krbsrvname`. Neither `keepalives` nor `replication` has a
+libpq environment variable, so `PGKEEPALIVES` and `PGREPLICATION` are ignored.
+Nonempty `PGREQUIREPEER`, `PGSSLCRL`, `PGSSLCRLDIR`, and `PGGSSLIB` request
+unsupported features and cause an input error.
 
 A pool checkout or database/sql reuse keeps the existing session.
 Replacement connections resolve environment/service
@@ -227,10 +233,12 @@ including Unix socket fallbacks, and preserves TLS and variable-length keys.
 | Arbitrary startup GUCs | Use standard `options='-c name=value'`; no mutable RuntimeParams map |
 | Compiled-in libpq defaults / system service directory | Go/platform defaults; no inferred libpq build paths |
 | `client_encoding=auto` | Explicitly unsupported; supply encoding |
-| Socket keepalive parameters / tcp_user_timeout / requirepeer | Explicitly unsupported string controls; custom DialFunc is available |
+| TCP keepalives | The default dialer accepts `keepalives=1` (default) or `keepalives=0`. A custom `DialFunc` controls its own sockets. |
+| Keepalive tuning / tcp_user_timeout / requirepeer | Unsupported string controls. Use a custom `DialFunc`. |
 | Client certificates | All three `sslcertmode` values are supported |
 | TLS compression and GSS encryption | Only `sslcompression=0` and `gssencmode=disable` are accepted |
-| CRL, key logging, engines, GSS delegation, SSPI, SCRAM key options, LDAP services | Explicitly unsupported |
+| GSS delegation | Only `gssdelegation=0` is accepted. The registered GSS provider controls delegation. |
+| CRL, key logging, engines, SSPI, SCRAM key options, LDAP services | Explicitly unsupported |
 | OpenSSL certificate-name and key-format corner cases | Go crypto/x509 and crypto/tls semantics; not an OpenSSL emulation |
 
 The capability matrix is intentionally narrower than libpq. Legacy APIs remain

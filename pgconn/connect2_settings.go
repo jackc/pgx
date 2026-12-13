@@ -35,8 +35,8 @@ type connectSettings struct {
 }
 
 var (
-	connect2Keys            = strings.Fields(`host hostaddr port database user password passfile connect_timeout sslmode sslnegotiation sslcert sslcertmode sslcompression sslkey sslrootcert sslpassword sslsni ssl_min_protocol_version ssl_max_protocol_version target_session_attrs load_balance_hosts channel_binding require_auth min_protocol_version max_protocol_version service servicefile options application_name fallback_application_name client_encoding timezone krbsrvname krbspn gssencmode statement_cache_capacity description_cache_capacity default_query_exec_mode`)
-	unsupportedConnect2Keys = strings.Fields(`keepalives keepalives_idle keepalives_interval keepalives_count tcp_user_timeout requirepeer sslcrl sslcrldir sslkeylogfile gsslib gssdelegation replication requirepass scram_client_key scram_server_key oauth_issuer oauth_client_id oauth_client_secret oauth_scope`)
+	connect2Keys            = strings.Fields(`host hostaddr port database user password passfile connect_timeout keepalives sslmode sslnegotiation sslcert sslcertmode sslcompression sslkey sslrootcert sslpassword sslsni ssl_min_protocol_version ssl_max_protocol_version target_session_attrs load_balance_hosts channel_binding require_auth min_protocol_version max_protocol_version service servicefile options application_name fallback_application_name client_encoding timezone krbsrvname krbspn gssencmode gssdelegation statement_cache_capacity description_cache_capacity default_query_exec_mode`)
+	unsupportedConnect2Keys = strings.Fields(`keepalives_idle keepalives_interval keepalives_count tcp_user_timeout requirepeer sslcrl sslcrldir sslkeylogfile gsslib replication requirepass scram_client_key scram_server_key oauth_issuer oauth_client_id oauth_client_secret oauth_scope`)
 )
 
 func validateConnect2Keys(values map[string]string) error {
@@ -52,6 +52,41 @@ func validateConnect2Keys(values map[string]string) error {
 		}
 	}
 	return nil
+}
+
+func parseConnect2EnvSettings() map[string]string {
+	env := parseEnvSettings()
+	// Preserve empty values until after precedence is resolved. Each setting
+	// has its own rules for whether an explicit empty value is valid.
+	for name, key := range map[string]string{
+		"PGHOSTADDR":              "hostaddr",
+		"PGLOADBALANCEHOSTS":      "load_balance_hosts",
+		"PGCLIENTENCODING":        "client_encoding",
+		"PGSSLMINPROTOCOLVERSION": "ssl_min_protocol_version",
+		"PGSSLMAXPROTOCOLVERSION": "ssl_max_protocol_version",
+		"PGKRBSRVNAME":            "krbsrvname",
+		"PGGSSDELEGATION":         "gssdelegation",
+		"PGGSSENCMODE":            "gssencmode",
+		"PGSSLCOMPRESSION":        "sslcompression",
+	} {
+		if value, present := os.LookupEnv(name); present {
+			env[key] = value
+		}
+	}
+
+	// Reject requests for unsupported features only under their actual libpq
+	// environment names. Many connection parameters have no environment name.
+	for name, key := range map[string]string{
+		"PGREQUIREPEER": "requirepeer",
+		"PGSSLCRL":      "sslcrl",
+		"PGSSLCRLDIR":   "sslcrldir",
+		"PGGSSLIB":      "gsslib",
+	} {
+		if value := os.Getenv(name); value != "" {
+			env[key] = value
+		}
+	}
+	return env
 }
 
 func resolveConnectSettings(connString string, opts ConnectOptions2) (*connectSettings, error) {
@@ -89,27 +124,7 @@ func resolveConnectSettings(connString string, opts ConnectOptions2) (*connectSe
 	if err = validateConnect2Keys(explicit); err != nil {
 		return nil, err
 	}
-	defaults, env := defaultSettings(), parseEnvSettings()
-	// Preserve empty values until after precedence is resolved. Each setting
-	// has its own rules for whether an explicit empty value is valid.
-	for name, key := range map[string]string{
-		"PGHOSTADDR":              "hostaddr",
-		"PGLOADBALANCEHOSTS":      "load_balance_hosts",
-		"PGCLIENTENCODING":        "client_encoding",
-		"PGSSLMINPROTOCOLVERSION": "ssl_min_protocol_version",
-		"PGSSLMAXPROTOCOLVERSION": "ssl_max_protocol_version",
-		"PGGSSENCMODE":            "gssencmode",
-		"PGSSLCOMPRESSION":        "sslcompression",
-	} {
-		if value, present := os.LookupEnv(name); present {
-			env[key] = value
-		}
-	}
-	for _, k := range unsupportedConnect2Keys {
-		if v := os.Getenv("PG" + strings.ToUpper(strings.ReplaceAll(k, "_", ""))); v != "" {
-			env[k] = v
-		}
-	}
+	defaults, env := defaultSettings(), parseConnect2EnvSettings()
 	inputs := mergeSettings(env, explicit)
 	if name := inputs["service"]; name != "" {
 		path := inputs["servicefile"]
@@ -153,7 +168,7 @@ func resolveConnectSettings(connString string, opts ConnectOptions2) (*connectSe
 	for k, d := range map[string]string{
 		"sslmode": "prefer", "sslcertmode": "allow", "sslnegotiation": "postgres", "sslsni": "1",
 		"channel_binding": "prefer", "load_balance_hosts": "disable", "target_session_attrs": "any",
-		"min_protocol_version": "3.0",
+		"min_protocol_version": "3.0", "keepalives": "1",
 	} {
 		if _, present := v[k]; !present {
 			v[k] = d
@@ -165,6 +180,9 @@ func resolveConnectSettings(connString string, opts ConnectOptions2) (*connectSe
 	if mode, ok := v["gssencmode"]; ok && mode != "disable" {
 		return nil, errors.New("only gssencmode=disable is supported")
 	}
+	if delegation, ok := v["gssdelegation"]; ok && delegation != "0" {
+		return nil, errors.New("only gssdelegation=0 is supported")
+	}
 	if compression, ok := v["sslcompression"]; ok && compression != "0" {
 		return nil, errors.New("only sslcompression=0 is supported")
 	}
@@ -175,6 +193,7 @@ func resolveConnectSettings(connString string, opts ConnectOptions2) (*connectSe
 		v["sslmode"] = "verify-full"
 	}
 	for k, valid := range map[string][]string{
+		"keepalives":           {"0", "1"},
 		"sslmode":              {"disable", "allow", "prefer", "require", "verify-ca", "verify-full"},
 		"sslnegotiation":       {"postgres", "direct"},
 		"sslsni":               {"", "0", "1"},
