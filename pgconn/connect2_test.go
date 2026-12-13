@@ -432,6 +432,7 @@ func TestConnect2EmptySettings(t *testing.T) {
 		{"min_protocol_version", "PGMINPROTOCOLVERSION", "3.0"},
 		{"max_protocol_version", "PGMAXPROTOCOLVERSION", "3.2"},
 		{"gssencmode", "PGGSSENCMODE", "disable"},
+		{"gssdelegation", "PGGSSDELEGATION", "0"},
 		{"sslcompression", "PGSSLCOMPRESSION", "0"},
 	} {
 		t.Run(tc.key, func(t *testing.T) {
@@ -464,18 +465,66 @@ func TestConnect2EmptySettings(t *testing.T) {
 	require.Empty(t, s.values["sslsni"])
 }
 
+func TestConnect2EnvironmentMappings(t *testing.T) {
+	connect2TestEnv(t)
+	// These connection parameters have no libpq environment variable.
+	for _, name := range []string{
+		"PGKEEPALIVES", "PGKEEPALIVESIDLE", "PGKEEPALIVESINTERVAL", "PGKEEPALIVESCOUNT",
+		"PGTCPUSERTIMEOUT", "PGSSLKEYLOGFILE", "PGREPLICATION", "PGREQUIREPASS",
+		"PGSCRAMCLIENTKEY", "PGSCRAMSERVERKEY", "PGOAUTHISSUER", "PGOAUTHCLIENTID",
+		"PGOAUTHCLIENTSECRET", "PGOAUTHSCOPE",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(name, "unrelated")
+			_, err := resolveConnectSettings("user=test", ConnectOptions2{})
+			require.NoError(t, err)
+		})
+	}
+
+	for name, key := range map[string]string{
+		"PGREQUIREPEER": "requirepeer",
+		"PGSSLCRL":      "sslcrl",
+		"PGSSLCRLDIR":   "sslcrldir",
+		"PGGSSLIB":      "gsslib",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(name, "requested")
+			_, err := resolveConnectSettings("user=test", ConnectOptions2{})
+			require.EqualError(t, err, fmt.Sprintf("unsupported connection parameter %q", key))
+			t.Setenv(name, "")
+			_, err = resolveConnectSettings("user=test", ConnectOptions2{})
+			require.NoError(t, err)
+		})
+	}
+
+	t.Setenv("PGKRBSRVNAME", "custom")
+	s, err := resolveConnectSettings("user=test", ConnectOptions2{})
+	require.NoError(t, err)
+	require.Equal(t, "custom", s.values["krbsrvname"])
+}
+
+func TestConnect2Keepalives(t *testing.T) {
+	connect2TestEnv(t)
+	for _, input := range []string{"", "keepalives=1", "keepalives=0"} {
+		s, err := resolveConnectSettings(input, ConnectOptions2{})
+		require.NoError(t, err)
+		require.Equal(t, input == "keepalives=0", s.defaultDialer().KeepAlive < 0, input)
+	}
+}
+
 func TestConnect2TransportSettings(t *testing.T) {
 	connect2TestEnv(t)
 	t.Setenv("PGGSSENCMODE", "disable")
+	t.Setenv("PGGSSDELEGATION", "0")
 	t.Setenv("PGSSLCOMPRESSION", "0")
 	t.Setenv("PGSSLCERTMODE", "allow")
 	ctx := connect2Context(t)
 	s := connect2Fixture(t, pgmock.ConnectionScript{Run: connect2OK()})
-	c, err := Connect2(ctx, "host=192.0.2.1 user=test sslmode=disable", ConnectOptions2{DialFunc: s.Dial})
+	c, err := Connect2(ctx, "host=192.0.2.1 user=test sslmode=disable keepalives=1", ConnectOptions2{DialFunc: s.Dial})
 	require.NoError(t, err)
 	c.Close(ctx)
 
-	for _, input := range []string{"sslcertmode=invalid", "gssencmode=require", "gssencmode=prefer", "sslcompression=1"} {
+	for _, input := range []string{"sslcertmode=invalid", "gssencmode=require", "gssencmode=prefer", "gssdelegation=1", "sslcompression=1"} {
 		_, err := resolveConnectSettings(input, ConnectOptions2{})
 		require.Error(t, err, input)
 	}
@@ -483,6 +532,12 @@ func TestConnect2TransportSettings(t *testing.T) {
 	_, err = resolveConnectSettings("user=test", ConnectOptions2{})
 	require.ErrorContains(t, err, "gssencmode")
 	_, err = resolveConnectSettings("gssencmode=disable sslcompression=0", ConnectOptions2{})
+	require.NoError(t, err)
+	t.Setenv("PGGSSENCMODE", "disable")
+	t.Setenv("PGGSSDELEGATION", "1")
+	_, err = resolveConnectSettings("user=test", ConnectOptions2{})
+	require.ErrorContains(t, err, "gssdelegation")
+	_, err = resolveConnectSettings("gssdelegation=0", ConnectOptions2{})
 	require.NoError(t, err)
 }
 
@@ -533,13 +588,13 @@ func TestConnect2UnknownKeyDiagnostics(t *testing.T) {
 			require.NotContains(t, err.Error(), "private")
 		}
 	}
-	_, err := Connect2(t.Context(), "keepalives=1", ConnectOptions2{})
-	require.ErrorContains(t, err, `unsupported connection parameter "keepalives"`)
+	_, err := Connect2(t.Context(), "keepalives_idle=5", ConnectOptions2{})
+	require.ErrorContains(t, err, `unsupported connection parameter "keepalives_idle"`)
 }
 
 func TestConnect2InputValidationBeforeIO(t *testing.T) {
 	connect2TestEnv(t)
-	for _, input := range []string{"service=missing search_path=secret", "host=a hostaddr=192.0.2.1,192.0.2.2", "hostaddr=not-an-ip", "sslmode=invalid", "sslnegotiation=invalid", "sslnegotiation=direct sslmode=prefer", "sslrootcert=system sslmode=require", "keepalives=1", "statement_cache_capacity=-1"} {
+	for _, input := range []string{"service=missing search_path=secret", "host=a hostaddr=192.0.2.1,192.0.2.2", "hostaddr=not-an-ip", "sslmode=invalid", "sslnegotiation=invalid", "sslnegotiation=direct sslmode=prefer", "sslrootcert=system sslmode=require", "keepalives=invalid", "statement_cache_capacity=-1"} {
 		t.Run(input, func(t *testing.T) {
 			_, err := Connect2(connect2Context(t), input, ConnectOptions2{DialFunc: func(context.Context, string, string) (net.Conn, error) {
 				t.Error("dial before validation")

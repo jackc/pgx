@@ -83,7 +83,8 @@ type ConnectionTracer interface {
 // behavior. Values are captured on entry; callbacks must support concurrent
 // calls when reused by a pool or connector, and honor the supplied context.
 type ConnectOptions2 struct {
-	ConnectionTracer           ConnectionTracer
+	ConnectionTracer ConnectionTracer
+	// A custom DialFunc controls TCP keepalives itself.
 	DialFunc                   DialFunc
 	LookupFunc                 LookupFunc
 	BuildFrontend              BuildFrontendFunc
@@ -164,11 +165,19 @@ func Connect2(ctx context.Context, connString string, opts ConnectOptions2) (con
 	return s.connect(ctx)
 }
 
+func (s *connectSettings) defaultDialer() *net.Dialer {
+	d := makeDefaultDialer()
+	if s.values["keepalives"] == "0" {
+		d.KeepAlive = -1
+	}
+	return d
+}
+
 func (s *connectSettings) connect(ctx context.Context) (*PgConn, error) {
 	opts, v := s.options, s.values
 	dial := opts.DialFunc
 	if dial == nil {
-		dial = makeDefaultDialer().DialContext
+		dial = s.defaultDialer().DialContext
 	}
 	lookup := opts.LookupFunc
 	if lookup == nil {
