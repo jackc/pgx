@@ -718,9 +718,9 @@ func TestConnect2SelectedSocketCancellation(t *testing.T) {
 
 func TestConnect2DeadlinePositionsAndTransports(t *testing.T) {
 	connect2TestEnv(t)
-	// Repeated equal destinations are separate address positions. TLS alternatives
-	// within one position must share a deadline; timers are released before moving.
-	var deadlines []time.Time
+	// Separate address positions can get identical deadline timestamps on a
+	// coarse clock. Check the lifetime of each timeout context directly.
+	var attempts []context.Context
 	var scripts []pgmock.ConnectionScript
 	scripts = append(scripts, pgmock.ConnectionScript{}, pgmock.ConnectionScript{Run: func(c net.Conn) error {
 		b := pgproto3.NewBackend(c, c)
@@ -732,17 +732,25 @@ func TestConnect2DeadlinePositionsAndTransports(t *testing.T) {
 		return err
 	}}, pgmock.ConnectionScript{Run: connect2OK()})
 	s := connect2Fixture(t, scripts...)
-	c, err := Connect2(connect2Context(t), "host=test user=test sslmode=prefer connect_timeout=2", ConnectOptions2{LookupFunc: func(context.Context, string) ([]string, error) { return []string{"192.0.2.1", "192.0.2.1"}, nil }, DialFunc: func(ctx context.Context, network, address string) (net.Conn, error) {
-		d, ok := ctx.Deadline()
-		require.True(t, ok)
-		deadlines = append(deadlines, d)
-		return s.Dial(ctx, network, address)
-	}})
+	c, err := Connect2(connect2Context(t), "host=test user=test sslmode=prefer connect_timeout=2", ConnectOptions2{
+		LookupFunc: func(context.Context, string) ([]string, error) {
+			return []string{"192.0.2.1", "192.0.2.1"}, nil
+		},
+		DialFunc: func(ctx context.Context, network, address string) (net.Conn, error) {
+			_, ok := ctx.Deadline()
+			require.True(t, ok)
+			if len(attempts) == 1 {
+				require.ErrorIs(t, attempts[0].Err(), context.Canceled)
+			}
+			attempts = append(attempts, ctx)
+			return s.Dial(ctx, network, address)
+		},
+	})
 	require.NoError(t, err)
 	c.Close(context.Background())
-	require.Len(t, deadlines, 3)
-	require.True(t, deadlines[1].After(deadlines[0]))
-	require.Equal(t, deadlines[1], deadlines[2])
+	require.Len(t, attempts, 3)
+	require.NotSame(t, attempts[0], attempts[1])
+	require.Same(t, attempts[1], attempts[2], "TLS and plaintext share the second address timeout")
 }
 
 func TestConnect2ProtocolDowngrade(t *testing.T) {
