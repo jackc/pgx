@@ -164,6 +164,15 @@ type TraceLogConfig struct {
 	// omitted. An argument is logged whole if cutting it would not make it shorter. []byte arguments are logged as hex,
 	// so MaxLogArgsLen bytes take twice as many characters. Zero or negative means the default of 64.
 	MaxLogArgsLen int
+
+	DisableQueryTracer         bool
+	DisableRenderedQueryTracer bool
+	DisableBatchTracer         bool
+	DisableCopyFromTracer      bool
+	DisablePrepareTracer       bool
+	DisableConnectTracer       bool
+	DisablePoolAcquireTracer   bool
+	DisablePoolReleaseTracer   bool
 }
 
 // DefaultTraceLogConfig returns the default configuration for TraceLog
@@ -174,14 +183,14 @@ func DefaultTraceLogConfig() *TraceLogConfig {
 	}
 }
 
-// TraceLog implements pgx.QueryTracer, pgx.BatchTracer, pgx.ConnectTracer, pgx.CopyFromTracer, pgxpool.AcquireTracer,
+// TraceLog implements pgx.QueryTracer, pgx.RenderedQueryTracer, pgx.BatchTracer, pgx.ConnectTracer, pgx.CopyFromTracer, pgxpool.AcquireTracer,
 // and pgxpool.ReleaseTracer. Logger and LogLevel are required. Config will be automatically initialized on the
 // first use if nil. QuerySuccessLogLevel optionally changes the level at which successful queries are logged.
 type TraceLog struct {
 	Logger   Logger
 	LogLevel LogLevel
 
-	// QuerySuccessLogLevel is the level at which a successfully completed query is logged: both the "Query" message
+	// QuerySuccessLogLevel is the level at which a successfully completed query is logged: all the "Query" message, the "RenderedQuery" message
 	// and the "BatchQuery" message logged for each query in a batch. Defaults to LogLevelInfo if unset (the zero
 	// value). LogLevelNone disables logging of successful queries. As with any other message, the query is logged
 	// only if LogLevel is at least QuerySuccessLogLevel. Failed queries are always logged at LogLevelError, and the
@@ -227,6 +236,7 @@ const (
 	tracelogConnectCtxKey
 	tracelogPrepareCtxKey
 	tracelogAcquireCtxKey
+	tracelogRenderedQueryCtxKey
 )
 
 type traceQueryData struct {
@@ -236,6 +246,12 @@ type traceQueryData struct {
 }
 
 func (tl *TraceLog) TraceQueryStart(ctx context.Context, conn *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	tl.ensureConfig()
+
+	if tl.Config.DisableQueryTracer {
+		return ctx
+	}
+
 	return context.WithValue(ctx, tracelogQueryCtxKey, &traceQueryData{
 		startTime: time.Now(),
 		sql:       data.SQL,
@@ -244,7 +260,10 @@ func (tl *TraceLog) TraceQueryStart(ctx context.Context, conn *pgx.Conn, data pg
 }
 
 func (tl *TraceLog) TraceQueryEnd(ctx context.Context, conn *pgx.Conn, data pgx.TraceQueryEndData) {
-	tl.ensureConfig()
+	if tl.Config.DisableQueryTracer {
+		return
+	}
+
 	queryData := ctx.Value(tracelogQueryCtxKey).(*traceQueryData)
 
 	endTime := time.Now()
@@ -262,18 +281,68 @@ func (tl *TraceLog) TraceQueryEnd(ctx context.Context, conn *pgx.Conn, data pgx.
 	}
 }
 
+type traceRenderedQueryData struct {
+	startTime time.Time
+	sql       string
+	args      []any
+}
+
+func (tl *TraceLog) TraceRenderedQueryStart(ctx context.Context, conn *pgx.Conn, data pgx.TraceRenderedQueryStartData) context.Context {
+	tl.ensureConfig()
+
+	if tl.Config.DisableRenderedQueryTracer {
+		return ctx
+	}
+
+	return context.WithValue(ctx, tracelogRenderedQueryCtxKey, &traceRenderedQueryData{
+		startTime: time.Now(),
+		sql:       data.SQL,
+		args:      data.Args,
+	})
+}
+
+func (tl *TraceLog) TraceRenderedQueryEnd(ctx context.Context, conn *pgx.Conn, data pgx.TraceRenderedQueryEndData) {
+	if tl.Config.DisableRenderedQueryTracer {
+		return
+	}
+
+	queryData := ctx.Value(tracelogRenderedQueryCtxKey).(*traceRenderedQueryData)
+
+	endTime := time.Now()
+	interval := endTime.Sub(queryData.startTime)
+
+	if data.Err != nil {
+		if tl.shouldLog(LogLevelError) {
+			tl.log(ctx, conn, LogLevelError, "RenderedQuery", map[string]any{"sql": queryData.sql, "args": logQueryArgs(queryData.args, tl.Config.MaxLogArgsLen), "err": data.Err, tl.Config.TimeKey: interval})
+		}
+		return
+	}
+
+	if lvl, ok := tl.querySuccessLogLevel(); ok {
+		tl.log(ctx, conn, lvl, "RenderedQuery", map[string]any{"sql": queryData.sql, "args": logQueryArgs(queryData.args, tl.Config.MaxLogArgsLen), tl.Config.TimeKey: interval, "commandTag": data.CommandTag.String()})
+	}
+}
+
 type traceBatchData struct {
 	startTime time.Time
 }
 
 func (tl *TraceLog) TraceBatchStart(ctx context.Context, conn *pgx.Conn, data pgx.TraceBatchStartData) context.Context {
+	tl.ensureConfig()
+
+	if tl.Config.DisableBatchTracer {
+		return ctx
+	}
+
 	return context.WithValue(ctx, tracelogBatchCtxKey, &traceBatchData{
 		startTime: time.Now(),
 	})
 }
 
 func (tl *TraceLog) TraceBatchQuery(ctx context.Context, conn *pgx.Conn, data pgx.TraceBatchQueryData) {
-	tl.ensureConfig()
+	if tl.Config.DisableBatchTracer {
+		return
+	}
 
 	// ReadStartTime is when pgx began reading this query's result, not when SendBatch was called, so this interval
 	// measures this query's own result consumption rather than its position in the batch.
@@ -295,7 +364,10 @@ func (tl *TraceLog) TraceBatchQuery(ctx context.Context, conn *pgx.Conn, data pg
 }
 
 func (tl *TraceLog) TraceBatchEnd(ctx context.Context, conn *pgx.Conn, data pgx.TraceBatchEndData) {
-	tl.ensureConfig()
+	if tl.Config.DisableBatchTracer {
+		return
+	}
+
 	queryData := ctx.Value(tracelogBatchCtxKey).(*traceBatchData)
 
 	endTime := time.Now()
@@ -320,6 +392,12 @@ type traceCopyFromData struct {
 }
 
 func (tl *TraceLog) TraceCopyFromStart(ctx context.Context, conn *pgx.Conn, data pgx.TraceCopyFromStartData) context.Context {
+	tl.ensureConfig()
+
+	if tl.Config.DisableCopyFromTracer {
+		return ctx
+	}
+
 	return context.WithValue(ctx, tracelogCopyFromCtxKey, &traceCopyFromData{
 		startTime:   time.Now(),
 		TableName:   data.TableName,
@@ -328,7 +406,10 @@ func (tl *TraceLog) TraceCopyFromStart(ctx context.Context, conn *pgx.Conn, data
 }
 
 func (tl *TraceLog) TraceCopyFromEnd(ctx context.Context, conn *pgx.Conn, data pgx.TraceCopyFromEndData) {
-	tl.ensureConfig()
+	if tl.Config.DisableCopyFromTracer {
+		return
+	}
+
 	copyFromData := ctx.Value(tracelogCopyFromCtxKey).(*traceCopyFromData)
 
 	endTime := time.Now()
@@ -352,6 +433,12 @@ type traceConnectData struct {
 }
 
 func (tl *TraceLog) TraceConnectStart(ctx context.Context, data pgx.TraceConnectStartData) context.Context {
+	tl.ensureConfig()
+
+	if tl.Config.DisableConnectTracer {
+		return ctx
+	}
+
 	return context.WithValue(ctx, tracelogConnectCtxKey, &traceConnectData{
 		startTime:  time.Now(),
 		connConfig: data.ConnConfig,
@@ -359,7 +446,10 @@ func (tl *TraceLog) TraceConnectStart(ctx context.Context, data pgx.TraceConnect
 }
 
 func (tl *TraceLog) TraceConnectEnd(ctx context.Context, data pgx.TraceConnectEndData) {
-	tl.ensureConfig()
+	if tl.Config.DisableConnectTracer {
+		return
+	}
+
 	connectData := ctx.Value(tracelogConnectCtxKey).(*traceConnectData)
 
 	endTime := time.Now()
@@ -397,6 +487,12 @@ type tracePrepareData struct {
 }
 
 func (tl *TraceLog) TracePrepareStart(ctx context.Context, _ *pgx.Conn, data pgx.TracePrepareStartData) context.Context {
+	tl.ensureConfig()
+
+	if tl.Config.DisablePrepareTracer {
+		return ctx
+	}
+
 	return context.WithValue(ctx, tracelogPrepareCtxKey, &tracePrepareData{
 		startTime: time.Now(),
 		name:      data.Name,
@@ -405,7 +501,10 @@ func (tl *TraceLog) TracePrepareStart(ctx context.Context, _ *pgx.Conn, data pgx
 }
 
 func (tl *TraceLog) TracePrepareEnd(ctx context.Context, conn *pgx.Conn, data pgx.TracePrepareEndData) {
-	tl.ensureConfig()
+	if tl.Config.DisablePrepareTracer {
+		return
+	}
+
 	prepareData := ctx.Value(tracelogPrepareCtxKey).(*tracePrepareData)
 
 	endTime := time.Now()
@@ -428,13 +527,22 @@ type traceAcquireData struct {
 }
 
 func (tl *TraceLog) TraceAcquireStart(ctx context.Context, _ *pgxpool.Pool, _ pgxpool.TraceAcquireStartData) context.Context {
+	tl.ensureConfig()
+
+	if tl.Config.DisablePoolAcquireTracer {
+		return ctx
+	}
+
 	return context.WithValue(ctx, tracelogAcquireCtxKey, &traceAcquireData{
 		startTime: time.Now(),
 	})
 }
 
 func (tl *TraceLog) TraceAcquireEnd(ctx context.Context, _ *pgxpool.Pool, data pgxpool.TraceAcquireEndData) {
-	tl.ensureConfig()
+	if tl.Config.DisablePoolAcquireTracer {
+		return
+	}
+
 	acquireData := ctx.Value(tracelogAcquireCtxKey).(*traceAcquireData)
 
 	endTime := time.Now()
@@ -455,6 +563,12 @@ func (tl *TraceLog) TraceAcquireEnd(ctx context.Context, _ *pgxpool.Pool, data p
 }
 
 func (tl *TraceLog) TraceRelease(_ *pgxpool.Pool, data pgxpool.TraceReleaseData) {
+	tl.ensureConfig()
+
+	if tl.Config.DisablePoolReleaseTracer {
+		return
+	}
+
 	if tl.shouldLog(LogLevelDebug) {
 		// there is no context on the TraceRelease callback
 		tl.log(context.Background(), data.Conn, LogLevelDebug, "Release", map[string]any{})

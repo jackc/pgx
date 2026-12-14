@@ -11,13 +11,14 @@ import (
 // Tracer can combine several tracers into one.
 // You can use New to automatically split tracers by interface.
 type Tracer struct {
-	QueryTracers       []pgx.QueryTracer
-	BatchTracers       []pgx.BatchTracer
-	CopyFromTracers    []pgx.CopyFromTracer
-	PrepareTracers     []pgx.PrepareTracer
-	ConnectTracers     []pgx.ConnectTracer
-	PoolAcquireTracers []pgxpool.AcquireTracer
-	PoolReleaseTracers []pgxpool.ReleaseTracer
+	QueryTracers         []pgx.QueryTracer
+	RenderedQueryTracers []pgx.RenderedQueryTracer
+	BatchTracers         []pgx.BatchTracer
+	CopyFromTracers      []pgx.CopyFromTracer
+	PrepareTracers       []pgx.PrepareTracer
+	ConnectTracers       []pgx.ConnectTracer
+	PoolAcquireTracers   []pgxpool.AcquireTracer
+	PoolReleaseTracers   []pgxpool.ReleaseTracer
 }
 
 // New returns new Tracer from tracers with automatically split tracers by interface.
@@ -26,6 +27,10 @@ func New(tracers ...pgx.QueryTracer) *Tracer {
 
 	for _, tracer := range tracers {
 		t.QueryTracers = append(t.QueryTracers, tracer)
+
+		if renderedQueryTracer, ok := tracer.(pgx.RenderedQueryTracer); ok {
+			t.RenderedQueryTracers = append(t.RenderedQueryTracers, renderedQueryTracer)
+		}
 
 		if batchTracer, ok := tracer.(pgx.BatchTracer); ok {
 			t.BatchTracers = append(t.BatchTracers, batchTracer)
@@ -66,6 +71,20 @@ func (t *Tracer) TraceQueryStart(ctx context.Context, conn *pgx.Conn, data pgx.T
 func (t *Tracer) TraceQueryEnd(ctx context.Context, conn *pgx.Conn, data pgx.TraceQueryEndData) {
 	for _, tracer := range t.QueryTracers {
 		tracer.TraceQueryEnd(ctx, conn, data)
+	}
+}
+
+func (t *Tracer) TraceRenderedQueryStart(ctx context.Context, conn *pgx.Conn, data pgx.TraceRenderedQueryStartData) context.Context {
+	for _, tracer := range t.RenderedQueryTracers {
+		ctx = tracer.TraceRenderedQueryStart(ctx, conn, data)
+	}
+
+	return ctx
+}
+
+func (t *Tracer) TraceRenderedQueryEnd(ctx context.Context, conn *pgx.Conn, data pgx.TraceRenderedQueryEndData) {
+	for _, tracer := range t.RenderedQueryTracers {
+		tracer.TraceRenderedQueryEnd(ctx, conn, data)
 	}
 }
 
