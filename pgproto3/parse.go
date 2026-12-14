@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"io"
 	"math"
 
 	"github.com/jackc/pgx/v5/internal/pgio"
@@ -24,30 +25,40 @@ func (*Parse) Frontend() {}
 func (dst *Parse) Decode(src []byte) error {
 	*dst = Parse{}
 
-	buf := bytes.NewBuffer(src)
-
-	b, err := buf.ReadBytes(0)
-	if err != nil {
-		return err
+	idx := bytes.IndexByte(src, 0)
+	if idx < 0 {
+		return io.EOF
 	}
-	dst.Name = string(b[:len(b)-1])
-
-	b, err = buf.ReadBytes(0)
-	if err != nil {
-		return err
+	if idx > 0 {
+		dst.Name = string(src[:idx])
 	}
-	dst.Query = string(b[:len(b)-1])
+	rp := idx + 1
 
-	if buf.Len() < 2 {
+	idx = bytes.IndexByte(src[rp:], 0)
+	if idx < 0 {
+		return io.EOF
+	}
+	if idx > 0 {
+		dst.Query = string(src[rp : rp+idx])
+	}
+	rp += idx + 1
+
+	if len(src)-rp < 2 {
 		return &invalidMessageFormatErr{messageType: "Parse"}
 	}
-	parameterOIDCount := int(binary.BigEndian.Uint16(buf.Next(2)))
+	parameterOIDCount := int(binary.BigEndian.Uint16(src[rp:]))
+	rp += 2
 
-	for range parameterOIDCount {
-		if buf.Len() < 4 {
+	if parameterOIDCount > 0 {
+		if len(src)-rp < parameterOIDCount*4 {
 			return &invalidMessageFormatErr{messageType: "Parse"}
 		}
-		dst.ParameterOIDs = append(dst.ParameterOIDs, binary.BigEndian.Uint32(buf.Next(4)))
+		oids := make([]uint32, parameterOIDCount)
+		for i := range parameterOIDCount {
+			oids[i] = binary.BigEndian.Uint32(src[rp:])
+			rp += 4
+		}
+		dst.ParameterOIDs = oids
 	}
 
 	return nil

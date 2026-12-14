@@ -12,6 +12,8 @@ import (
 	"github.com/jackc/pgx/v5/internal/pgio"
 )
 
+var emptyInt16Slice = []int16{}
+
 type Bind struct {
 	DestinationPortal    string
 	PreparedStatement    string
@@ -26,20 +28,31 @@ func (*Bind) Frontend() {}
 // Decode decodes src into dst. src must contain the complete message with the exception of the initial 1 byte message
 // type identifier and 4 byte message length.
 func (dst *Bind) Decode(src []byte) error {
-	*dst = Bind{}
+	dst.DestinationPortal = ""
+	dst.PreparedStatement = ""
+	prevParamFmt := dst.ParameterFormatCodes
+	prevParams := dst.Parameters
+	prevResultFmt := dst.ResultFormatCodes
+	dst.ParameterFormatCodes = nil
+	dst.Parameters = nil
+	dst.ResultFormatCodes = nil
 
 	idx := bytes.IndexByte(src, 0)
 	if idx < 0 {
 		return &invalidMessageFormatErr{messageType: "Bind"}
 	}
-	dst.DestinationPortal = string(src[:idx])
+	if idx > 0 {
+		dst.DestinationPortal = string(src[:idx])
+	}
 	rp := idx + 1
 
 	idx = bytes.IndexByte(src[rp:], 0)
 	if idx < 0 {
 		return &invalidMessageFormatErr{messageType: "Bind"}
 	}
-	dst.PreparedStatement = string(src[rp : rp+idx])
+	if idx > 0 {
+		dst.PreparedStatement = string(src[rp : rp+idx])
+	}
 	rp += idx + 1
 
 	if len(src[rp:]) < 2 {
@@ -49,10 +62,13 @@ func (dst *Bind) Decode(src []byte) error {
 	rp += 2
 
 	if parameterFormatCodeCount > 0 {
-		dst.ParameterFormatCodes = make([]int16, parameterFormatCodeCount)
-
-		if len(src[rp:]) < len(dst.ParameterFormatCodes)*2 {
+		if len(src[rp:]) < parameterFormatCodeCount*2 {
 			return &invalidMessageFormatErr{messageType: "Bind"}
+		}
+		if cap(prevParamFmt) < parameterFormatCodeCount || cap(prevParamFmt)-parameterFormatCodeCount > 32 {
+			dst.ParameterFormatCodes = make([]int16, parameterFormatCodeCount, max(16, parameterFormatCodeCount))
+		} else {
+			dst.ParameterFormatCodes = prevParamFmt[:parameterFormatCodeCount]
 		}
 		for i := range parameterFormatCodeCount {
 			dst.ParameterFormatCodes[i] = int16(binary.BigEndian.Uint16(src[rp:]))
@@ -67,7 +83,11 @@ func (dst *Bind) Decode(src []byte) error {
 	rp += 2
 
 	if parameterCount > 0 {
-		dst.Parameters = make([][]byte, parameterCount)
+		if cap(prevParams) < parameterCount || cap(prevParams)-parameterCount > 32 {
+			dst.Parameters = make([][]byte, parameterCount, max(16, parameterCount))
+		} else {
+			dst.Parameters = prevParams[:parameterCount]
+		}
 
 		for i := range parameterCount {
 			if len(src[rp:]) < 4 {
@@ -79,6 +99,7 @@ func (dst *Bind) Decode(src []byte) error {
 
 			// null
 			if msgSize == -1 {
+				dst.Parameters[i] = nil
 				continue
 			}
 
@@ -97,13 +118,25 @@ func (dst *Bind) Decode(src []byte) error {
 	resultFormatCodeCount := int(binary.BigEndian.Uint16(src[rp:]))
 	rp += 2
 
-	dst.ResultFormatCodes = make([]int16, resultFormatCodeCount)
-	if len(src[rp:]) < len(dst.ResultFormatCodes)*2 {
-		return &invalidMessageFormatErr{messageType: "Bind"}
-	}
-	for i := range resultFormatCodeCount {
-		dst.ResultFormatCodes[i] = int16(binary.BigEndian.Uint16(src[rp:]))
-		rp += 2
+	if resultFormatCodeCount == 0 {
+		if prevResultFmt != nil && cap(prevResultFmt) <= 32 {
+			dst.ResultFormatCodes = prevResultFmt[:0]
+		} else {
+			dst.ResultFormatCodes = emptyInt16Slice
+		}
+	} else {
+		if len(src[rp:]) < resultFormatCodeCount*2 {
+			return &invalidMessageFormatErr{messageType: "Bind"}
+		}
+		if cap(prevResultFmt) < resultFormatCodeCount || cap(prevResultFmt)-resultFormatCodeCount > 32 {
+			dst.ResultFormatCodes = make([]int16, resultFormatCodeCount, max(16, resultFormatCodeCount))
+		} else {
+			dst.ResultFormatCodes = prevResultFmt[:resultFormatCodeCount]
+		}
+		for i := range resultFormatCodeCount {
+			dst.ResultFormatCodes[i] = int16(binary.BigEndian.Uint16(src[rp:]))
+			rp += 2
+		}
 	}
 
 	return nil
