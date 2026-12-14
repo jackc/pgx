@@ -95,7 +95,6 @@ type PgConn struct {
 	config         *Config
 	runtime        *connectionRuntime
 	connectionInfo ConnectionInfo
-	clientOptions  map[string]string
 
 	status byte // One of connStatus* constants
 
@@ -2465,7 +2464,6 @@ type HijackedConn struct {
 	CustomData        map[string]any
 	runtime           *connectionRuntime
 	info              ConnectionInfo
-	clientOptions     map[string]string
 	negotiatedTLS     *tls.Conn
 }
 
@@ -2493,7 +2491,8 @@ func (pgConn *PgConn) Hijack() (*HijackedConn, error) {
 		Frontend:          pgConn.frontend,
 		Config:            pgConn.config,
 		CustomData:        pgConn.customData,
-		runtime:           pgConn.runtime, info: pgConn.connectionInfo, clientOptions: pgConn.clientOptions,
+		runtime:           pgConn.runtime,
+		info:              pgConn.connectionInfo,
 	}, nil
 }
 
@@ -2524,8 +2523,9 @@ func Construct(hc *HijackedConn) (*PgConn, error) {
 		txStatus:          hc.TxStatus,
 		frontend:          hc.Frontend,
 		config:            hc.Config,
-		runtime:           runtime, connectionInfo: hc.info, clientOptions: hc.clientOptions,
-		customData: hc.CustomData,
+		runtime:           runtime,
+		connectionInfo:    hc.info,
+		customData:        hc.CustomData,
 
 		status: connStatusIdle,
 

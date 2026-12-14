@@ -631,7 +631,7 @@ func TestConnect2UnknownKeyDiagnostics(t *testing.T) {
 
 func TestConnect2InputValidationBeforeIO(t *testing.T) {
 	connect2TestEnv(t)
-	for _, input := range []string{"service=missing search_path=secret", "host=a hostaddr=192.0.2.1,192.0.2.2", "hostaddr=not-an-ip", "sslmode=invalid", "sslnegotiation=invalid", "sslnegotiation=direct sslmode=prefer", "sslrootcert=system sslmode=require", "keepalives=invalid", "statement_cache_capacity=-1"} {
+	for _, input := range []string{"service=missing search_path=secret", "host=a hostaddr=192.0.2.1,192.0.2.2", "hostaddr=not-an-ip", "sslmode=invalid", "sslnegotiation=invalid", "sslnegotiation=direct sslmode=prefer", "sslrootcert=system sslmode=require", "keepalives=invalid"} {
 		t.Run(input, func(t *testing.T) {
 			_, err := Connect2(connect2Context(t), input, ConnectOptions2{DialFunc: func(context.Context, string, string) (net.Conn, error) {
 				t.Error("dial before validation")

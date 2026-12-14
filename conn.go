@@ -210,18 +210,9 @@ func ParseConfigWithOptions(connString string, options ParseConfigOptions) (*Con
 	defaultQueryExecMode := QueryExecModeCacheStatement
 	if s, ok := config.RuntimeParams["default_query_exec_mode"]; ok {
 		delete(config.RuntimeParams, "default_query_exec_mode")
-		switch s {
-		case "cache_statement":
-			defaultQueryExecMode = QueryExecModeCacheStatement
-		case "cache_describe":
-			defaultQueryExecMode = QueryExecModeCacheDescribe
-		case "describe_exec":
-			defaultQueryExecMode = QueryExecModeDescribeExec
-		case "exec":
-			defaultQueryExecMode = QueryExecModeExec
-		case "simple_protocol":
-			defaultQueryExecMode = QueryExecModeSimpleProtocol
-		default:
+		var ok bool
+		defaultQueryExecMode, ok = parseQueryExecMode(s)
+		if !ok {
 			return nil, pgconn.NewParseConfigError(
 				connString, "invalid default_query_exec_mode", fmt.Errorf("unknown value %q", s),
 			)
@@ -733,6 +724,23 @@ const (
 	// support the extended protocol.
 	QueryExecModeSimpleProtocol
 )
+
+func parseQueryExecMode(s string) (QueryExecMode, bool) {
+	switch s {
+	case "cache_statement":
+		return QueryExecModeCacheStatement, true
+	case "cache_describe":
+		return QueryExecModeCacheDescribe, true
+	case "describe_exec":
+		return QueryExecModeDescribeExec, true
+	case "exec":
+		return QueryExecModeExec, true
+	case "simple_protocol":
+		return QueryExecModeSimpleProtocol, true
+	default:
+		return 0, false
+	}
+}
 
 func (m QueryExecMode) String() string {
 	switch m {

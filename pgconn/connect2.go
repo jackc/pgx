@@ -7,7 +7,6 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
-	"maps"
 	mathrand "math/rand/v2"
 	"net"
 	"slices"
@@ -130,13 +129,6 @@ func tlsConnectionState(conn *tls.Conn) *tls.ConnectionState {
 		return nil
 	}
 	return &state
-}
-
-// ClientOption returns a pgx execution extension resolved by Connect2. These
-// options are never sent to PostgreSQL. It exposes no mutable parsed state.
-func (c *PgConn) ClientOption(name string) (string, bool) {
-	v, ok := c.clientOptions[name]
-	return v, ok
 }
 
 // Connect2 establishes a physical connection from fresh string, environment,
@@ -403,7 +395,6 @@ func (s *connectScheduler) connectTransport(ctx context.Context, h *logicalHost,
 }
 
 func (s *connectScheduler) finishConnect(ctx context.Context, conn *PgConn, pass int) connectResult {
-	conn.clientOptions = maps.Clone(s.clientOptions)
 	if err := s.validateTarget(ctx, conn, pass); err != nil {
 		conn.Close(ctx)
 		s.failures = append(s.failures, &ConnectionError{Info: conn.ConnectionInfo(), Phase: "target", Err: err})

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strconv"
 
+	"github.com/jackc/pgx/v5/internal/connstring"
 	"github.com/jackc/pgx/v5/internal/stmtcache"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -47,6 +48,8 @@ func (o ConnectOptions2) Copy() ConnectOptions2 {
 	return o
 }
 
+// Connect2 accepts the three execution settings described by [ParseConfig] in
+// the connection string. Service files can only supply pgconn settings.
 // Connect2 establishes a connection with fresh input resolution for each physical
 // connection. See pgconn.Connect2. Use PgConn().ConnectionInfo() for destination
 // diagnostics. Config returns captured inputs for reconnecting through Connect2;
@@ -73,6 +76,10 @@ func Connect2(ctx context.Context, connString string, opts ConnectOptions2) (c *
 	if opts.DefaultQueryExecMode != nil && (*opts.DefaultQueryExecMode < QueryExecModeCacheStatement || *opts.DefaultQueryExecMode > QueryExecModeSimpleProtocol) {
 		return nil, errors.New("invalid query execution mode")
 	}
+	physicalString, err := config.extractExecutionSettings()
+	if err != nil {
+		return nil, &pgconn.ConnectionError{Phase: "input", Err: err}
+	}
 	c = &Conn{
 		config:             config,
 		typeMap:            pgtype.NewMap(),
@@ -98,7 +105,7 @@ func Connect2(ctx context.Context, connString string, opts ConnectOptions2) (c *
 			c.bufferNotifications(src, n)
 		}
 	}
-	low, err := pgconn.Connect2(ctx, connString, physicalOptions)
+	low, err := pgconn.Connect2(ctx, physicalString, physicalOptions)
 	if err != nil {
 		return nil, err
 	}
@@ -115,35 +122,6 @@ func Connect2(ctx context.Context, connString string, opts ConnectOptions2) (c *
 	if err = ctx.Err(); err != nil {
 		return nil, err
 	}
-	statementCapacity, descriptionCapacity := 512, 512
-	mode := QueryExecModeCacheStatement
-	for k, dst := range map[string]*int{"statement_cache_capacity": &statementCapacity, "description_cache_capacity": &descriptionCapacity} {
-		if v, ok := low.ClientOption(k); ok {
-			*dst, err = strconv.Atoi(v)
-			if err != nil || *dst < 0 {
-				return nil, fmt.Errorf("invalid %s", k)
-			}
-		}
-	}
-	if v, ok := low.ClientOption("default_query_exec_mode"); ok {
-		m, exists := map[string]QueryExecMode{"cache_statement": QueryExecModeCacheStatement, "cache_describe": QueryExecModeCacheDescribe, "describe_exec": QueryExecModeDescribeExec, "exec": QueryExecModeExec, "simple_protocol": QueryExecModeSimpleProtocol}[v]
-		if !exists {
-			return nil, errors.New("invalid default_query_exec_mode")
-		}
-		mode = m
-	}
-	if opts.StatementCacheCapacity != nil {
-		statementCapacity = *opts.StatementCacheCapacity
-	}
-	if opts.DescriptionCacheCapacity != nil {
-		descriptionCapacity = *opts.DescriptionCacheCapacity
-	}
-	if opts.DefaultQueryExecMode != nil {
-		mode = *opts.DefaultQueryExecMode
-	}
-	config.StatementCacheCapacity = statementCapacity
-	config.DescriptionCacheCapacity = descriptionCapacity
-	config.DefaultQueryExecMode = mode
 	c.pgConn = low
 	if t, ok := opts.Tracer.(BatchTracer); ok {
 		c.batchTracer = t
@@ -154,11 +132,11 @@ func Connect2(ctx context.Context, connString string, opts ConnectOptions2) (c *
 	if t, ok := opts.Tracer.(PrepareTracer); ok {
 		c.prepareTracer = t
 	}
-	if statementCapacity > 0 {
-		c.statementCache = stmtcache.NewLRUCache(statementCapacity)
+	if config.StatementCacheCapacity > 0 {
+		c.statementCache = stmtcache.NewLRUCache(config.StatementCacheCapacity)
 	}
-	if descriptionCapacity > 0 {
-		c.descriptionCache = stmtcache.NewLRUCache(descriptionCapacity)
+	if config.DescriptionCacheCapacity > 0 {
+		c.descriptionCache = stmtcache.NewLRUCache(config.DescriptionCacheCapacity)
 	}
 	if opts.AfterConnect != nil {
 		if err = opts.AfterConnect(ctx, c); err != nil {
@@ -172,4 +150,47 @@ func Connect2(ctx context.Context, connString string, opts ConnectOptions2) (c *
 		return nil, errors.New("AfterConnect left connection closed or busy")
 	}
 	return c, nil
+}
+
+// extractExecutionSettings leaves the original inputs intact for Config and tracing.
+func (cc *ConnConfig) extractExecutionSettings() (string, error) {
+	opts := cc.Connect2Options
+	settings, remaining, err := connstring.Extract(cc.Connect2String, []string{
+		"statement_cache_capacity", "description_cache_capacity", "default_query_exec_mode",
+	}, opts.ConnStringAllowedKeys)
+	if err != nil {
+		return "", err
+	}
+
+	for _, cache := range []struct {
+		key           string
+		dst, override *int
+	}{
+		{"statement_cache_capacity", &cc.StatementCacheCapacity, opts.StatementCacheCapacity},
+		{"description_cache_capacity", &cc.DescriptionCacheCapacity, opts.DescriptionCacheCapacity},
+	} {
+		*cache.dst = 512
+		if value, ok := settings[cache.key]; ok {
+			n, err := strconv.ParseInt(value, 10, 32)
+			if err != nil || n < 0 {
+				return "", fmt.Errorf("invalid %s", cache.key)
+			}
+			*cache.dst = int(n)
+		}
+		if cache.override != nil {
+			*cache.dst = *cache.override
+		}
+	}
+	cc.DefaultQueryExecMode = QueryExecModeCacheStatement
+	if value, ok := settings["default_query_exec_mode"]; ok {
+		mode, ok := parseQueryExecMode(value)
+		if !ok {
+			return "", errors.New("invalid default_query_exec_mode")
+		}
+		cc.DefaultQueryExecMode = mode
+	}
+	if opts.DefaultQueryExecMode != nil {
+		cc.DefaultQueryExecMode = *opts.DefaultQueryExecMode
+	}
+	return remaining, nil
 }
