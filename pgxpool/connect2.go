@@ -1,32 +1,35 @@
 package pgxpool
 
 import (
+	"cmp"
 	"context"
 	"errors"
-	"runtime"
+	"fmt"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/internal/connstring"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
-// Options supplies pool lifecycle policy separately from connection inputs.
-// Nil pointers use defaults. Supply pool sizing here instead of using pool_*
-// connection-string parameters.
+// Options supplies pool lifecycle policy and connection inputs for New2.
+// Non-nil pointer fields override the connection string, including explicit
+// zeros. MaxConns and HealthCheckPeriod override it when nonzero.
 type Options struct {
 	Connection pgx.ConnectOptions2
-	// MaxConns defaults to the greater of 4 or runtime.NumCPU() when zero.
+	// MaxConns defaults to the greater of 4 or runtime.NumCPU().
 	MaxConns     int32
-	MinConns     int32
-	MinIdleConns int32
+	MinConns     *int32
+	MinIdleConns *int32
 	// MaxConnLifetime defaults to one hour. Zero disables age-based expiration.
 	MaxConnLifetime       *time.Duration
-	MaxConnLifetimeJitter time.Duration
+	MaxConnLifetimeJitter *time.Duration
 	// MaxConnIdleTime defaults to 30 minutes. With zero, each health check
 	// can close any idle connection while the pool is above MinConns.
 	MaxConnIdleTime *time.Duration
-	// HealthCheckPeriod defaults to one minute when zero.
+	// HealthCheckPeriod defaults to one minute.
 	HealthCheckPeriod time.Duration
-	PingTimeout       time.Duration
+	PingTimeout       *time.Duration
 	// ConnectTimeout limits physical connection creation through the pool's
 	// AfterConnect callback, independently of libpq's per-address connect_timeout.
 	// Nil defaults to two minutes. Explicit zero disables the outer limit.
@@ -42,67 +45,101 @@ type Options struct {
 // own synchronization obligations when shared across connections.
 func (o Options) Copy() Options {
 	o.Connection = o.Connection.Copy()
-	for _, field := range []**time.Duration{&o.MaxConnLifetime, &o.MaxConnIdleTime, &o.ConnectTimeout} {
-		if *field != nil {
-			v := **field
-			*field = &v
-		}
-	}
+	o.MinConns = copyPointer(o.MinConns)
+	o.MinIdleConns = copyPointer(o.MinIdleConns)
+	o.MaxConnLifetime = copyPointer(o.MaxConnLifetime)
+	o.MaxConnLifetimeJitter = copyPointer(o.MaxConnLifetimeJitter)
+	o.MaxConnIdleTime = copyPointer(o.MaxConnIdleTime)
+	o.PingTimeout = copyPointer(o.PingTimeout)
+	o.ConnectTimeout = copyPointer(o.ConnectTimeout)
 	return o
 }
 
-// New2 creates a pool retaining only original connection inputs. Each physical
-// creation (including replacement) calls pgx.Connect2 and resolves fresh external
-// inputs. Ordinary checkout reuses live sessions. Config returns captured inputs
+func copyPointer[T any](p *T) *T {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func valueOr[T any](p *T, fallback T) T {
+	if p != nil {
+		return *p
+	}
+	return fallback
+}
+
+// New2 accepts the pool settings described by [ParseConfig] in connString.
+// Pool settings are read once. Service files can only supply pgconn settings.
+// Each physical connection calls pgx.Connect2 and resolves fresh external inputs.
+// Ordinary checkout reuses live sessions. Config returns captured inputs
 // and effective pool settings; use its ConnString and New2Options with New2 to
 // create another pool. The snapshot cannot be passed to NewWithConfig.
 func New2(ctx context.Context, connString string, opts Options) (*Pool, error) {
 	opts = opts.Copy()
 	connection := opts.Connection.Copy()
+	settings, remaining, err := connstring.Extract(connString, []string{
+		"pool_max_conns", "pool_min_conns", "pool_min_idle_conns", "pool_max_conn_lifetime",
+		"pool_max_conn_idle_time", "pool_health_check_period", "pool_max_conn_lifetime_jitter", "pool_ping_timeout",
+	}, connection.ConnStringAllowedKeys)
+	if err != nil {
+		return nil, &pgconn.ConnectionError{Phase: "input", Err: err}
+	}
+
 	// All three parse-origin flags remain unset: the pool, pgx, and embedded
 	// pgconn snapshots are inspection data, not legacy connection configs.
 	config := &Config{
-		ConnConfig:            &pgx.ConnConfig{Connect2String: connString, Connect2Options: &connection, Tracer: connection.Tracer},
-		New2Options:           &opts,
-		MaxConns:              max(4, int32(runtime.NumCPU())),
-		MinConns:              opts.MinConns,
-		MinIdleConns:          opts.MinIdleConns,
-		MaxConnLifetime:       time.Hour,
-		MaxConnIdleTime:       30 * time.Minute,
-		HealthCheckPeriod:     time.Minute,
-		MaxConnLifetimeJitter: opts.MaxConnLifetimeJitter,
-		PingTimeout:           opts.PingTimeout,
-		AfterConnect:          opts.AfterConnect,
-		PrepareConn:           opts.PrepareConn,
-		AfterRelease:          opts.AfterRelease,
-		BeforeClose:           opts.BeforeClose,
-		ShouldPing:            opts.ShouldPing,
+		new2ConnString: connString,
+		ConnConfig:     &pgx.ConnConfig{Connect2String: remaining, Connect2Options: &connection, Tracer: connection.Tracer},
+		New2Options:    &opts,
+		AfterConnect:   opts.AfterConnect,
+		PrepareConn:    opts.PrepareConn,
+		AfterRelease:   opts.AfterRelease,
+		BeforeClose:    opts.BeforeClose,
+		ShouldPing:     opts.ShouldPing,
 	}
-	if opts.MaxConns != 0 {
-		config.MaxConns = opts.MaxConns
+	if key, err := config.parsePoolSettings(settings); err != nil {
+		// The underlying parse error may quote the input value.
+		return nil, &pgconn.ConnectionError{Phase: "input", Err: fmt.Errorf("invalid %s", key)}
 	}
-	if opts.HealthCheckPeriod != 0 {
-		config.HealthCheckPeriod = opts.HealthCheckPeriod
+	// Validate individual string values even when overridden. Only compare
+	// minimums with the maximum after applying all overrides.
+	if err := config.validatePoolValues(); err != nil {
+		return nil, &pgconn.ConnectionError{Phase: "input", Err: err}
 	}
 
-	for _, pair := range []struct{ src, dst *time.Duration }{{opts.MaxConnLifetime, &config.MaxConnLifetime}, {opts.MaxConnIdleTime, &config.MaxConnIdleTime}} {
-		if pair.src != nil {
-			*pair.dst = *pair.src
-		}
+	config.MaxConns = cmp.Or(opts.MaxConns, config.MaxConns)
+	config.MinConns = valueOr(opts.MinConns, config.MinConns)
+	config.MinIdleConns = valueOr(opts.MinIdleConns, config.MinIdleConns)
+	config.MaxConnLifetime = valueOr(opts.MaxConnLifetime, config.MaxConnLifetime)
+	config.MaxConnLifetimeJitter = valueOr(opts.MaxConnLifetimeJitter, config.MaxConnLifetimeJitter)
+	config.MaxConnIdleTime = valueOr(opts.MaxConnIdleTime, config.MaxConnIdleTime)
+	config.HealthCheckPeriod = cmp.Or(opts.HealthCheckPeriod, config.HealthCheckPeriod)
+	config.PingTimeout = valueOr(opts.PingTimeout, config.PingTimeout)
+	timeout := valueOr(opts.ConnectTimeout, 2*time.Minute)
+	if err := config.validatePoolValues(); err != nil {
+		return nil, err
 	}
-
-	timeout := 2 * time.Minute
-	if opts.ConnectTimeout != nil {
-		timeout = *opts.ConnectTimeout
-	}
-	if config.MaxConns <= 0 || config.MinConns < 0 || config.MinIdleConns < 0 || config.MinConns > config.MaxConns || config.MinIdleConns > config.MaxConns {
+	if config.MinConns > config.MaxConns || config.MinIdleConns > config.MaxConns {
 		return nil, errors.New("invalid pool size")
 	}
-	if config.MaxConnLifetime < 0 || config.MaxConnIdleTime < 0 || config.HealthCheckPeriod <= 0 || config.MaxConnLifetimeJitter < 0 || config.PingTimeout < 0 || timeout < 0 {
+	if timeout < 0 {
 		return nil, errors.New("invalid pool duration")
 	}
 	factory := func(ctx context.Context) (*pgx.Conn, error) {
-		return pgx.Connect2(ctx, connString, connection)
+		return pgx.Connect2(ctx, remaining, connection)
 	}
 	return newPool(ctx, config, factory, timeout)
+}
+
+func (c *Config) validatePoolValues() error {
+	if c.MaxConns <= 0 || c.MinConns < 0 || c.MinIdleConns < 0 {
+		return errors.New("invalid pool size")
+	}
+	if c.MaxConnLifetime < 0 || c.MaxConnIdleTime < 0 || c.HealthCheckPeriod <= 0 ||
+		c.MaxConnLifetimeJitter < 0 || c.PingTimeout < 0 {
+		return errors.New("invalid pool duration")
+	}
+	return nil
 }

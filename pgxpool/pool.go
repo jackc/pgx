@@ -120,8 +120,9 @@ type ShouldPingParams struct {
 // [NewWithConfig] must be created by [ParseConfig]. [New2] returns an inspection
 // snapshot through [Pool.Config]; it cannot be used with NewWithConfig.
 type Config struct {
-	// For New2 snapshots, ConnConfig contains captured connection inputs, not
-	// resolved execution settings. Inspect an acquired connection's Config for those.
+	// For New2 snapshots, ConnConfig contains the inputs passed to pgx.Connect2,
+	// with pool settings removed. Inspect an acquired connection's Config for
+	// the effective execution settings.
 	ConnConfig *pgx.ConnConfig
 
 	// New2Options captures the original New2 options, including pointer presence.
@@ -206,7 +207,8 @@ type Config struct {
 	// The default is 1 minute.
 	HealthCheckPeriod time.Duration
 
-	createdByParseConfig bool // Used to enforce created by ParseConfig rule.
+	new2ConnString       string // Original input before removing pool settings.
+	createdByParseConfig bool   // Used to enforce created by ParseConfig rule.
 }
 
 // Copy returns a deep copy of the config that is safe to use and modify.
@@ -225,7 +227,12 @@ func (c *Config) Copy() *Config {
 }
 
 // ConnString returns the original string supplied to ParseConfig or New2.
-func (c *Config) ConnString() string { return c.ConnConfig.ConnString() }
+func (c *Config) ConnString() string {
+	if !c.createdByParseConfig {
+		return c.new2ConnString
+	}
+	return c.ConnConfig.ConnString()
+}
 
 // New creates a new Pool. See [ParseConfig] for information on connString format and
 // [NewWithConfig] for how connections are established in the background.
@@ -407,99 +414,65 @@ func ParseConfig(connString string) (*Config, error) {
 		createdByParseConfig: true,
 	}
 
-	if s, ok := config.ConnConfig.Config.RuntimeParams["pool_max_conns"]; ok {
-		delete(connConfig.Config.RuntimeParams, "pool_max_conns")
-		n, err := strconv.ParseInt(s, 10, 32)
-		if err != nil {
-			return nil, pgconn.NewParseConfigError(connString, "cannot parse pool_max_conns", err)
-		}
-		if n < 1 {
-			return nil, pgconn.NewParseConfigError(connString, "pool_max_conns too small", err)
-		}
-		config.MaxConns = int32(n)
-	} else {
-		config.MaxConns = defaultMaxConns
-		if numCPU := int32(runtime.NumCPU()); numCPU > config.MaxConns {
-			config.MaxConns = numCPU
-		}
+	key, err := config.parsePoolSettings(connConfig.RuntimeParams)
+	if config.MaxConns < 1 {
+		return nil, pgconn.NewParseConfigError(connString, "pool_max_conns too small", nil)
 	}
-
-	if s, ok := config.ConnConfig.Config.RuntimeParams["pool_min_conns"]; ok {
-		delete(connConfig.Config.RuntimeParams, "pool_min_conns")
-		n, err := strconv.ParseInt(s, 10, 32)
-		if err != nil {
-			return nil, pgconn.NewParseConfigError(connString, "cannot parse pool_min_conns", err)
-		}
-		config.MinConns = int32(n)
-	} else {
-		config.MinConns = defaultMinConns
+	if err != nil {
+		return nil, pgconn.NewParseConfigError(connString, "cannot parse "+key, err)
 	}
-
-	if s, ok := config.ConnConfig.Config.RuntimeParams["pool_min_idle_conns"]; ok {
-		delete(connConfig.Config.RuntimeParams, "pool_min_idle_conns")
-		n, err := strconv.ParseInt(s, 10, 32)
-		if err != nil {
-			return nil, pgconn.NewParseConfigError(connString, "cannot parse pool_min_idle_conns", err)
-		}
-		config.MinIdleConns = int32(n)
-	} else {
-		config.MinIdleConns = defaultMinIdleConns
-	}
-
-	if s, ok := config.ConnConfig.Config.RuntimeParams["pool_max_conn_lifetime"]; ok {
-		delete(connConfig.Config.RuntimeParams, "pool_max_conn_lifetime")
-		d, err := time.ParseDuration(s)
-		if err != nil {
-			return nil, pgconn.NewParseConfigError(connString, "cannot parse pool_max_conn_lifetime", err)
-		}
-		config.MaxConnLifetime = d
-	} else {
-		config.MaxConnLifetime = defaultMaxConnLifetime
-	}
-
-	if s, ok := config.ConnConfig.Config.RuntimeParams["pool_max_conn_idle_time"]; ok {
-		delete(connConfig.Config.RuntimeParams, "pool_max_conn_idle_time")
-		d, err := time.ParseDuration(s)
-		if err != nil {
-			return nil, pgconn.NewParseConfigError(connString, "cannot parse pool_max_conn_idle_time", err)
-		}
-		config.MaxConnIdleTime = d
-	} else {
-		config.MaxConnIdleTime = defaultMaxConnIdleTime
-	}
-
-	if s, ok := config.ConnConfig.Config.RuntimeParams["pool_health_check_period"]; ok {
-		delete(connConfig.Config.RuntimeParams, "pool_health_check_period")
-		d, err := time.ParseDuration(s)
-		if err != nil {
-			return nil, pgconn.NewParseConfigError(connString, "cannot parse pool_health_check_period", err)
-		}
-		config.HealthCheckPeriod = d
-	} else {
-		config.HealthCheckPeriod = defaultHealthCheckPeriod
-	}
-
-	if s, ok := config.ConnConfig.Config.RuntimeParams["pool_max_conn_lifetime_jitter"]; ok {
-		delete(connConfig.Config.RuntimeParams, "pool_max_conn_lifetime_jitter")
-		d, err := time.ParseDuration(s)
-		if err != nil {
-			return nil, pgconn.NewParseConfigError(connString, "cannot parse pool_max_conn_lifetime_jitter", err)
-		}
-		config.MaxConnLifetimeJitter = d
-	}
-
-	if s, ok := config.ConnConfig.Config.RuntimeParams["pool_ping_timeout"]; ok {
-		delete(connConfig.Config.RuntimeParams, "pool_ping_timeout")
-		d, err := time.ParseDuration(s)
-		if err != nil {
-			return nil, pgconn.NewParseConfigError(connString, "cannot parse pool_ping_timeout", err)
-		}
-		config.PingTimeout = d
-	} else {
-		config.PingTimeout = defaultPingTimeout
-	}
-
 	return config, nil
+}
+
+// parsePoolSettings consumes the pool parameters in settings. ParseConfig
+// supplies legacy RuntimeParams, while New2 supplies only parameters extracted
+// from the original string. Each caller handles errors and overrides separately.
+func (c *Config) parsePoolSettings(settings map[string]string) (string, error) {
+	c.MaxConns = max(defaultMaxConns, int32(runtime.NumCPU()))
+	c.MinConns = defaultMinConns
+	c.MinIdleConns = defaultMinIdleConns
+	c.MaxConnLifetime = defaultMaxConnLifetime
+	c.MaxConnIdleTime = defaultMaxConnIdleTime
+	c.HealthCheckPeriod = defaultHealthCheckPeriod
+	c.PingTimeout = defaultPingTimeout
+
+	for _, setting := range []struct {
+		key string
+		dst *int32
+	}{
+		{"pool_max_conns", &c.MaxConns},
+		{"pool_min_conns", &c.MinConns},
+		{"pool_min_idle_conns", &c.MinIdleConns},
+	} {
+		if value, ok := settings[setting.key]; ok {
+			n, err := strconv.ParseInt(value, 10, 32)
+			if err != nil {
+				return setting.key, err
+			}
+			*setting.dst = int32(n)
+			delete(settings, setting.key)
+		}
+	}
+	for _, setting := range []struct {
+		key string
+		dst *time.Duration
+	}{
+		{"pool_max_conn_lifetime", &c.MaxConnLifetime},
+		{"pool_max_conn_idle_time", &c.MaxConnIdleTime},
+		{"pool_health_check_period", &c.HealthCheckPeriod},
+		{"pool_max_conn_lifetime_jitter", &c.MaxConnLifetimeJitter},
+		{"pool_ping_timeout", &c.PingTimeout},
+	} {
+		if value, ok := settings[setting.key]; ok {
+			d, err := time.ParseDuration(value)
+			if err != nil {
+				return setting.key, err
+			}
+			*setting.dst = d
+			delete(settings, setting.key)
+		}
+	}
+	return "", nil
 }
 
 // Close closes all connections in the pool and rejects future [Pool.Acquire] calls. Blocks until all connections are returned
