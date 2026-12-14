@@ -30,12 +30,11 @@ type connectSettings struct {
 	tlsMinVersion uint16
 	tlsMaxVersion uint16
 	options       ConnectOptions2
-	clientOptions map[string]string
 	random        *mathrand.Rand // optional deterministic source for protocol fixtures
 }
 
 var (
-	connect2Keys            = strings.Fields(`host hostaddr port database user password passfile connect_timeout keepalives sslmode sslnegotiation sslcert sslcertmode sslcompression sslkey sslrootcert sslpassword sslsni ssl_min_protocol_version ssl_max_protocol_version target_session_attrs load_balance_hosts channel_binding require_auth min_protocol_version max_protocol_version service servicefile options application_name fallback_application_name client_encoding timezone krbsrvname krbspn gssencmode gssdelegation statement_cache_capacity description_cache_capacity default_query_exec_mode`)
+	connect2Keys            = strings.Fields(`host hostaddr port database user password passfile connect_timeout keepalives sslmode sslnegotiation sslcert sslcertmode sslcompression sslkey sslrootcert sslpassword sslsni ssl_min_protocol_version ssl_max_protocol_version target_session_attrs load_balance_hosts channel_binding require_auth min_protocol_version max_protocol_version service servicefile options application_name fallback_application_name client_encoding timezone krbsrvname krbspn gssencmode gssdelegation`)
 	unsupportedConnect2Keys = strings.Fields(`keepalives_idle keepalives_interval keepalives_count tcp_user_timeout requirepeer sslcrl sslcrldir sslkeylogfile gsslib replication requirepass scram_client_key scram_server_key oauth_issuer oauth_client_id oauth_client_secret oauth_scope`)
 )
 
@@ -139,7 +138,7 @@ func resolveConnectSettings(connString string, opts ConnectOptions2) (*connectSe
 			return nil, e
 		}
 		if e = validateConnect2Keys(service); e != nil {
-			return nil, e
+			return nil, fmt.Errorf("invalid service settings: %w", e)
 		}
 		inputs = mergeSettings(env, service, explicit)
 	}
@@ -241,7 +240,7 @@ func resolveConnectSettings(connString string, opts ConnectOptions2) (*connectSe
 	if opts.MaxProtocolMessageBodyLen < 0 {
 		return nil, errors.New("negative MaxProtocolMessageBodyLen")
 	}
-	s := &connectSettings{values: v, options: opts, clientOptions: make(map[string]string)}
+	s := &connectSettings{values: v, options: opts}
 	var ok bool
 	s.tlsMinVersion, ok = parseTLSVersion(v["ssl_min_protocol_version"], tls.VersionTLS12)
 	if !ok {
@@ -265,21 +264,6 @@ func resolveConnectSettings(connString string, opts ConnectOptions2) (*connectSe
 			}
 			s.timeout = time.Duration(n) * time.Second
 		}
-	}
-	for _, k := range []string{"statement_cache_capacity", "description_cache_capacity"} {
-		if val, ok := v[k]; ok {
-			n, e := strconv.ParseInt(val, 10, 32)
-			if e != nil || n < 0 {
-				return nil, fmt.Errorf("invalid %s", k)
-			}
-			s.clientOptions[k] = val
-		}
-	}
-	if val, ok := v["default_query_exec_mode"]; ok {
-		if !slices.Contains([]string{"cache_statement", "cache_describe", "describe_exec", "exec", "simple_protocol"}, val) {
-			return nil, errors.New("invalid default_query_exec_mode")
-		}
-		s.clientOptions["default_query_exec_mode"] = val
 	}
 	names := strings.Split(v["host"], ",")
 	addresses := strings.Split(v["hostaddr"], ",")
