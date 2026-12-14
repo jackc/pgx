@@ -4,6 +4,8 @@
   private pool/stdlib factories, and fresh-input `OpenDB2` / `GetConnector2` adapters. The legacy APIs remain available.
   `Config()` returns copied constructor inputs for new-path objects, protected against legacy constructor use.
   Connection tracing uses the existing `ConnectTracer` interface with an input snapshot.
+  `pgx.Connect2` and `pgxpool.New2` accept execution and pool settings in connection strings at their respective
+  layers. When migrating, move these settings out of service files and into the string or Go options.
 * New-path behavior includes logical host/address scheduling, hostaddr, host/address balancing, per-host password
   matching, phase-aware transport retries, full prefer-standby passes, selected-endpoint cancellation, strict client
   parameter validation, and TLS/authentication policy enforcement. See [migration and capabilities](CONNECTION_STRATEGY.md).

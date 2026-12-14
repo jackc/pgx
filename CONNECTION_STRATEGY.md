@@ -15,16 +15,17 @@ pool, err := pgxpool.New2(ctx, connString, pgxpool.Options{})
 db := stdlib.OpenDB2(connString, stdlib.Options2{})
 ```
 
-All options are values. Nil callbacks request defaults. Pointer execution and
-pool settings distinguish defaults from explicit zero. Pool `MaxConns` and
-`HealthCheckPeriod` are value fields with zero selecting their defaults (the greater
-of 4 or `runtime.NumCPU()`, and one minute respectively); negative values are rejected.
-A zero `MaxConnLifetime` disables age-based expiration. A zero `MaxConnIdleTime`
-lets the next health check close idle connections down to `MinConns`.
-Nil versus empty `ConnStringAllowedKeys` means unrestricted versus reject all string keys.
-The allow-list only restricts the original string, including aliases and repeated
-keys. Environment and service configuration are trusted inputs. Known unsupported
-client settings and unknown keys are rejected rather than sent as server GUCs.
+Pass options by value. Nil callbacks request defaults. For execution and pool
+settings, explicit Go options take precedence over the connection string, which
+in turn takes precedence over defaults. A nil pointer leaves the string setting
+in effect. A pointer to zero overrides it. The two scalar pool fields,
+`MaxConns` and `HealthCheckPeriod`, override the string only when nonzero.
+
+A nil `ConnStringAllowedKeys` permits all supported keys. An empty slice rejects
+all string keys. The allow-list applies to the entire original string, including
+aliases, repeated keys, execution settings, and pool settings. Environment and
+service configuration are trusted inputs. The new APIs reject unsupported
+client settings and unknown keys.
 
 `pgx.Connect2` returns `*pgx.Conn`; `pgxpool.New2` returns `*pgxpool.Pool`.
 Both paths use the existing connection, pool, acquired-connection, and transaction
@@ -41,11 +42,12 @@ nil before TLS is established; later hooks, errors, and connection snapshots inc
 negotiated state where available. Nested TLS slices and certificates are shared
 with crypto/tls and must be treated as read-only.
 
-For a `New2` pool, `New2Options` captures all original pool and connection options,
-including whether pointer settings were omitted or explicitly zero. The existing
-lifecycle fields report effective pool settings. `ConnConfig` contains captured
-connection inputs; execution settings are resolved per physical connection, so
-inspect an acquired connection's config for those.
+For a `New2` pool, `pool.Config().ConnString()` returns the full original string.
+`New2Options` captures all original pool and connection options, including whether
+pointer settings were omitted or explicitly zero. The lifecycle fields report
+effective pool settings. The nested `ConnConfig` captures the inputs passed to
+`pgx.Connect2`, with the pool settings removed. Inspect an acquired connection's
+config for the effective execution settings.
 
 ```go
 config := conn.Config()
@@ -82,16 +84,62 @@ directly from each attempt and disables buffering.
 Low-level `pgconn.Connect2` consumers must supply `OnNotification` to receive
 notifications; pgconn does not buffer them without a handler.
 
-The recognized pgx string extensions are `statement_cache_capacity`,
-`description_cache_capacity`, and `default_query_exec_mode`. They are validated
-before dialing and never sent to the server. Set `StatementCacheCapacity`,
-`DescriptionCacheCapacity`, and `DefaultQueryExecMode` directly on
-`pgx.ConnectOptions2` to override them. Defaults remain 512/512 and
-`cache_statement`. Zero capacities disable the corresponding caches.
+### Execution and pool settings
+
+Use either keyword/value syntax or a PostgreSQL URL. For example, these strings
+give `pgxpool.New2` the same pool limit and query mode.
+
+```text
+host=localhost dbname=app pool_max_conns=10 default_query_exec_mode=exec
+postgres://localhost/app?pool_max_conns=10&default_query_exec_mode=exec
+```
+
+`pgxpool.New2` reads the eight pool settings once and passes the remaining
+string to `pgx.Connect2` for each physical connection. `pgx.Connect2` reads the
+three execution settings before calling `pgconn.Connect2`. Each layer checks
+its settings even when Go options override them. If a key occurs more than
+once, the last value wins. Direct calls to `pgx.Connect2` reject pool keys.
+Direct calls to `pgconn.Connect2` reject both groups.
+
+| Connection string | Go override | Default |
+| --- | --- | --- |
+| `statement_cache_capacity` | `pgx.ConnectOptions2.StatementCacheCapacity` | 512 |
+| `description_cache_capacity` | `pgx.ConnectOptions2.DescriptionCacheCapacity` | 512 |
+| `default_query_exec_mode` | `pgx.ConnectOptions2.DefaultQueryExecMode` | `cache_statement` |
+| `pool_max_conns` | `pgxpool.Options.MaxConns` | Greater of 4 or `runtime.NumCPU()` |
+| `pool_min_conns` | `pgxpool.Options.MinConns` | 0 |
+| `pool_min_idle_conns` | `pgxpool.Options.MinIdleConns` | 0 |
+| `pool_max_conn_lifetime` | `pgxpool.Options.MaxConnLifetime` | 1h |
+| `pool_max_conn_lifetime_jitter` | `pgxpool.Options.MaxConnLifetimeJitter` | 0 |
+| `pool_max_conn_idle_time` | `pgxpool.Options.MaxConnIdleTime` | 30m |
+| `pool_health_check_period` | `pgxpool.Options.HealthCheckPeriod` | 1m |
+| `pool_ping_timeout` | `pgxpool.Options.PingTimeout` | 0 (no timeout) |
+
+Use `pgxpool.Options.Connection` for pgx overrides on a pool. This example
+overrides the pool minimum with zero and sets the statement cache size to 128.
+
+```go
+var minConns int32
+capacity := 128
+pool, err := pgxpool.New2(ctx, connString, pgxpool.Options{
+    MinConns:   &minConns,
+    Connection: pgx.ConnectOptions2{StatementCacheCapacity: &capacity},
+})
+```
+
+Zero cache capacities disable the corresponding caches. A zero
+`MaxConnLifetime` disables age-based expiration. A zero `MaxConnIdleTime`
+lets the next health check close idle connections down to `MinConns`.
+
+**Migrating service files.** The legacy parsers accept execution and pool
+settings in service definitions. Move those settings to the connection string
+or Go options before switching to the new APIs. Only pgconn settings are valid
+in a selected service. A key from the table causes an error when a physical
+connection is opened, even if the string also supplies that key.
 
 ### Refresh and ownership
 
-Each physical connection resolves string > service > environment > defaults,
+For pgconn settings, each physical connection resolves string > service > environment > defaults,
 then validates the selected values. An explicitly empty value can override a
 lower-priority value. For example, `sslmode=''` overrides `PGSSLMODE=verify-full`
 and fails validation before dialing.
@@ -181,8 +229,8 @@ Callbacks receive contexts and must cooperate with cancellation.
 
 The new pool's outer connection timeout spans creation through the pool's
 `AfterConnect` hook. It defaults to two minutes. Explicit zero disables it.
-It is separate from libpq's per-address timeout. Pool sizes and
-lifecycle settings are supplied in `Options`, not `pool_*` string extensions.
+Set it with `pgxpool.Options.ConnectTimeout`. The connection string's
+`connect_timeout` controls the separate per-address timeout.
 
 Use the existing `GetPoolConnector` or `OpenDBFromPool` with a `New2` pool.
 These adapters acquire/release through the pool; `OpenDBFromPool` sets database/sql's
@@ -257,7 +305,7 @@ available for applications needing customization the new constructors do not sup
 | Edit RuntimeParams | Standard `options` string or dedicated standard parameter |
 | Parse once and ConnectConfig repeatedly | Retain string and captured options; call Connect2 for each physical connection |
 | TraceConnectStart with ConnConfig | Reuse ConnectTracer; inspect Connect2String/Connect2Options for new-path inputs and ConnectionInfo for the selected endpoint |
-| NewWithConfig / stdlib.OpenDB | New2 / OpenDB2 with separate lifecycle/options values |
+| NewWithConfig / stdlib.OpenDB | New2 / OpenDB2 with a connection string and Go options |
 
 Review configuration mutations and custom connect tracers when migrating.
 Renaming calls mechanically does not preserve retry semantics or default-refresh
