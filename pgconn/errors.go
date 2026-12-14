@@ -7,6 +7,8 @@ import (
 	"net"
 	"regexp"
 	"strings"
+
+	"github.com/jackc/pgx/v5/internal/connstring"
 )
 
 // SafeToRetry checks if the err is guaranteed to have occurred before sending any data to the server.
@@ -320,7 +322,7 @@ func redactURLPassword(connString string) string {
 		p = brokenUserinfo.ReplaceAllLiteralString(p, ":xxxxxx@")
 	}
 
-	qi := uriQueryStart(p)
+	qi := connstring.QueryStart(p)
 	if qi < 0 {
 		b.WriteString(p)
 		return b.String()
@@ -338,7 +340,7 @@ func redactURLPassword(connString string) string {
 			b.WriteString(pair)
 			continue
 		}
-		switch canonicalConnStringKey(uriDecodeLenient(rawKey)) {
+		switch canonicalConnStringKey(connstring.DecodeURILenient(rawKey)) {
 		case "password", "sslpassword":
 			b.WriteString(rawKey)
 			b.WriteByte('=')
@@ -372,48 +374,6 @@ func uriStructureUnambiguous(connString string) bool {
 		}
 	}
 	return true
-}
-
-// uriQueryStart returns the index of the '?' that begins the query component
-// of p (the post-scheme, post-userinfo part of a connection URI), or -1 if
-// there is none. It follows parseURLSettings' structure: '[' at the start of
-// a netloc element opens an IPv6 bracket whose contents -- deliberately
-// unvalidated -- may contain a literal '?' that is host data, not the query
-// delimiter. On an unterminated bracket (the parser errors there) it falls
-// back to the first '?' anywhere. With no valid structure to follow,
-// over-including text gives the best-effort redactor more candidate pairs to
-// inspect.
-func uriQueryStart(p string) int {
-	i := 0
-	for {
-		if i < len(p) && p[i] == '[' {
-			end := strings.IndexByte(p[i:], ']')
-			if end < 0 {
-				return strings.IndexByte(p, '?')
-			}
-			i += end + 1
-		}
-		// Host and port data: everything up to a '/', '?', or ','.
-		for i < len(p) && p[i] != '/' && p[i] != '?' && p[i] != ',' {
-			i++
-		}
-		if i < len(p) && p[i] == ',' {
-			i++
-			continue
-		}
-		break
-	}
-	if i == len(p) {
-		return -1
-	}
-	if p[i] == '?' {
-		return i
-	}
-	// p[i] == '/': a path follows; the first '?' after it starts the query.
-	if j := strings.IndexByte(p[i:], '?'); j >= 0 {
-		return i + j
-	}
-	return -1
 }
 
 type NotPreferredError struct {

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5/internal/connstring"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -680,7 +681,7 @@ func TestURIDecode(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.raw, func(t *testing.T) {
-			got, err := uriDecode(tt.raw, "")
+			got, err := connstring.DecodeURI(tt.raw, "")
 			if tt.wantErr != "" {
 				require.EqualError(t, err, tt.wantErr)
 				return
