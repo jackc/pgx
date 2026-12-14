@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"maps"
 	"strings"
+
+	"github.com/jackc/pgx/v5/internal/connstring"
 )
 
 // This file parses PostgreSQL connection URIs using a parser designed to
@@ -79,14 +81,14 @@ func parseURLSettings(connString string) (settings map[string]string, meta parse
 		user, password, hasPassword := strings.Cut(p[:i], ":")
 		p = p[i+1:]
 		if user != "" {
-			val, err := uriDecode(user, "")
+			val, err := connstring.DecodeURI(user, "")
 			if err != nil {
 				return nil, meta, err
 			}
 			settings["user"] = val
 		}
 		if hasPassword && password != "" {
-			val, err := uriDecode(password, "password")
+			val, err := connstring.DecodeURI(password, "password")
 			if err != nil {
 				return nil, meta, err
 			}
@@ -147,7 +149,7 @@ func parseURLSettings(connString string) (settings map[string]string, meta parse
 	// means %2C decodes to a comma that later splits like a real separator --
 	// a host name containing a literal comma is inexpressible, as in libpq.
 	if hostBuf.Len() > 0 {
-		hostList, err := uriDecode(hostBuf.String(), "")
+		hostList, err := connstring.DecodeURI(hostBuf.String(), "")
 		if err != nil {
 			return nil, meta, err
 		}
@@ -164,7 +166,7 @@ func parseURLSettings(connString string) (settings map[string]string, meta parse
 	// counts as implied even when it decodes to empty.
 	if portBuf.Len() > 0 {
 		meta.impliedEmptyPortList = strings.Trim(portBuf.String(), ",") == ""
-		portList, err := uriDecode(portBuf.String(), "")
+		portList, err := connstring.DecodeURI(portBuf.String(), "")
 		if err != nil {
 			return nil, meta, err
 		}
@@ -182,7 +184,7 @@ func parseURLSettings(connString string) (settings map[string]string, meta parse
 		// Like libpq, an empty path component leaves dbname unset so the
 		// default stays in effect.
 		if dbname != "" {
-			val, err := uriDecode(dbname, "")
+			val, err := connstring.DecodeURI(dbname, "")
 			if err != nil {
 				return nil, meta, err
 			}
@@ -228,38 +230,8 @@ func parseURLQueryParams(params string, settings map[string]string, meta *parseU
 	// only when it occurs after the final explicit sslmode.
 	sslWasLast := false
 
-	for params != "" {
-		pair := params
-		if i := strings.IndexByte(params, '&'); i >= 0 {
-			pair = params[:i]
-			params = params[i+1:]
-		} else {
-			params = ""
-		}
-
-		rawKey, rawValue, found := strings.Cut(pair, "=")
-		if !found {
-			return fmt.Errorf(`missing key/value separator "=" in URI query parameter: "%s"`, rawKey)
-		}
-		if strings.IndexByte(rawValue, '=') >= 0 {
-			return fmt.Errorf(`extra key/value separator "=" in URI query parameter: "%s"`, rawKey)
-		}
-
-		key, err := uriDecode(rawKey, "")
-		if err != nil {
-			return err
-		}
+	err := connstring.ScanQuery(params, func(key, value string, _, _ int) error {
 		key = canonicalConnStringKey(key)
-
-		secretName := ""
-		if key == "password" || key == "sslpassword" {
-			secretName = key
-		}
-		value, err := uriDecode(rawValue, secretName)
-		if err != nil {
-			return err
-		}
-
 		// Resolve repeated ssl values under their raw key before applying the
 		// JDBC compatibility alias. Otherwise ssl=true would overwrite an
 		// independent explicit sslmode that must reappear if a later ssl value
@@ -279,6 +251,10 @@ func parseURLQueryParams(params string, settings map[string]string, meta *parseU
 		}
 
 		settings[key] = value
+		return nil
+	})
+	if err != nil {
+		return err
 	}
 
 	if value, ok := settings["ssl"]; ok && value == "true" {
@@ -289,109 +265,4 @@ func parseURLQueryParams(params string, settings map[string]string, meta *parseU
 	}
 
 	return nil
-}
-
-// uriDecode percent-decodes a URI component with the same rules as libpq's
-// conninfo_uri_decode: '%' followed by exactly two case-insensitive hex
-// digits, %00 forbidden, leading and trailing ASCII spaces skipped, interior
-// spaces rejected. Decoded bytes are emitted raw with no character set
-// validation.
-//
-// If secretName is non-empty, error messages identify that component by name
-// instead of quoting its raw value. This prevents the known component's raw
-// contents from being copied into the decode error; it does not make the
-// separate, best-effort redaction of an invalid connection string complete.
-func uriDecode(raw, secretName string) (string, error) {
-	// The component may be a secret; every error must be built by fail so the
-	// quote-the-raw-value-or-not redaction decision lives in exactly one place.
-	fail := func(secretFormat, publicFormat string) (string, error) {
-		if secretName != "" {
-			return "", fmt.Errorf(secretFormat, secretName)
-		}
-		return "", fmt.Errorf(publicFormat, raw)
-	}
-
-	var b strings.Builder
-	b.Grow(len(raw))
-
-	i := 0
-	for i < len(raw) && raw[i] == ' ' {
-		i++
-	}
-	for i < len(raw) && raw[i] != ' ' {
-		if raw[i] != '%' {
-			b.WriteByte(raw[i])
-			i++
-			continue
-		}
-
-		var hi, lo byte
-		var ok1, ok2 bool
-		if i+1 < len(raw) {
-			hi, ok1 = hexDigit(raw[i+1])
-		}
-		if i+2 < len(raw) {
-			lo, ok2 = hexDigit(raw[i+2])
-		}
-		if !ok1 || !ok2 {
-			return fail("invalid percent-encoded token in %s", `invalid percent-encoded token: "%s"`)
-		}
-
-		c := hi<<4 | lo
-		if c == 0 {
-			return fail("forbidden value %%00 in percent-encoded value in %s", `forbidden value %%00 in percent-encoded value: "%s"`)
-		}
-		b.WriteByte(c)
-		i += 3
-	}
-	for i < len(raw) && raw[i] == ' ' {
-		i++
-	}
-	if i < len(raw) {
-		return fail("unexpected spaces found in %s, use percent-encoded spaces (%%20) instead", `unexpected spaces found in "%s", use percent-encoded spaces (%%20) instead`)
-	}
-
-	return b.String(), nil
-}
-
-// uriDecodeLenient is a non-failing variant of uriDecode used for best-effort
-// redaction: valid percent-encodings are decoded, anything uriDecode would
-// reject passes through unchanged. Redaction processing itself must not fail,
-// and it must see the same key spelling the parser would (pass%77ord decodes
-// to password), so encoded password keys are recognized even in connection
-// strings that do not parse. This helps recognize keys but cannot make
-// redaction complete when malformed input has ambiguous component boundaries.
-func uriDecodeLenient(raw string) string {
-	raw = strings.Trim(raw, " ")
-
-	var b strings.Builder
-	b.Grow(len(raw))
-
-	for i := 0; i < len(raw); {
-		if raw[i] == '%' && i+2 < len(raw) {
-			hi, ok1 := hexDigit(raw[i+1])
-			lo, ok2 := hexDigit(raw[i+2])
-			if ok1 && ok2 {
-				b.WriteByte(hi<<4 | lo)
-				i += 3
-				continue
-			}
-		}
-		b.WriteByte(raw[i])
-		i++
-	}
-
-	return b.String()
-}
-
-func hexDigit(c byte) (byte, bool) {
-	switch {
-	case c >= '0' && c <= '9':
-		return c - '0', true
-	case c >= 'A' && c <= 'F':
-		return c - 'A' + 10, true
-	case c >= 'a' && c <= 'f':
-		return c - 'a' + 10, true
-	}
-	return 0, false
 }
