@@ -30,6 +30,10 @@ func TestExtendedQueryBuilderResetReleasesParams(t *testing.T) {
 		t.Fatalf("len(ParamValues) = %d, want %d", got, want)
 	}
 
+	if cap(eqb.ParamValues) == len(eqb.ParamValues) {
+		t.Fatal("no spare capacity, the check below would pass vacuously")
+	}
+
 	// Entries past len are no longer part of the current query, so they must not keep the
 	// previous query's buffers alive.
 	tail := eqb.ParamValues[len(eqb.ParamValues):cap(eqb.ParamValues)]
