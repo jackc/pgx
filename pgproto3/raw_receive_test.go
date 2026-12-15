@@ -22,8 +22,7 @@ func TestFrontendReceiveRaw(t *testing.T) {
 	for range 2 {
 		raw, err := f.ReceiveRaw()
 		require.NoError(t, err)
-		require.IsType(t, &pgproto3.RawBackendMessage{}, raw)
-		assert.Equal(t, byte('D'), raw.(*pgproto3.RawBackendMessage).MessageType())
+		assert.Equal(t, byte('D'), raw.MessageType())
 		encoded, err := raw.Encode(nil)
 		require.NoError(t, err)
 		assert.Equal(t, row, encoded)
@@ -101,8 +100,7 @@ func TestFrontendReceiveRawLeavesPartialMessage(t *testing.T) {
 
 	raw, err := f.ReceiveRaw()
 	require.NoError(t, err)
-	require.IsType(t, &pgproto3.RawBackendMessage{}, raw)
-	assert.Equal(t, byte('D'), raw.(*pgproto3.RawBackendMessage).MessageType())
+	assert.Equal(t, byte('D'), raw.MessageType())
 	encoded, err := raw.Encode(nil)
 	require.NoError(t, err)
 	assert.Equal(t, row, encoded)
@@ -207,8 +205,7 @@ func TestFrontendReceiveRawMessageLargerThanReadBuffer(t *testing.T) {
 	f := pgproto3.NewFrontend(bytes.NewReader(row), io.Discard)
 	raw, err := f.ReceiveRaw()
 	require.NoError(t, err)
-	require.IsType(t, &pgproto3.RawBackendMessage{}, raw)
-	assert.Equal(t, byte('D'), raw.(*pgproto3.RawBackendMessage).MessageType())
+	assert.Equal(t, byte('D'), raw.MessageType())
 	encoded, err := raw.Encode(nil)
 	require.NoError(t, err)
 	assert.Equal(t, row, encoded)
@@ -219,10 +216,8 @@ func TestRawBackendMessageDecode(t *testing.T) {
 
 	row := []byte{'D', 0, 0, 0, 6, 0, 0}
 	f := pgproto3.NewFrontend(bytes.NewReader(row), io.Discard)
-	msg, err := f.ReceiveRaw()
+	raw, err := f.ReceiveRaw()
 	require.NoError(t, err)
-	require.IsType(t, &pgproto3.RawBackendMessage{}, msg)
-	raw := msg.(*pgproto3.RawBackendMessage)
 
 	newRow, err := (&pgproto3.DataRow{Values: [][]byte{[]byte("new")}}).Encode(nil)
 	require.NoError(t, err)
@@ -243,8 +238,7 @@ func TestFrontendReceiveRawOtherMessageType(t *testing.T) {
 
 	raw, err := f.ReceiveRaw()
 	require.NoError(t, err)
-	require.IsType(t, &pgproto3.RawBackendMessage{}, raw)
-	assert.Equal(t, byte('C'), raw.(*pgproto3.RawBackendMessage).MessageType())
+	assert.Equal(t, byte('C'), raw.MessageType())
 	encoded, err := raw.Encode(nil)
 	require.NoError(t, err)
 	assert.Equal(t, wire, encoded)
