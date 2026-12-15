@@ -1704,13 +1704,17 @@ func (mrr *MultiResultReader) ReadAll() ([]*Result, error) {
 	return results, err
 }
 
+func (mrr *MultiResultReader) failReceive(err error) {
+	mrr.pgConn.contextWatcher.Unwatch()
+	mrr.err = normalizeTimeoutError(mrr.ctx, err)
+	mrr.closed = true
+	mrr.pgConn.asyncClose()
+}
+
 func (mrr *MultiResultReader) receiveMessage() (pgproto3.BackendMessage, error) {
 	msg, err := mrr.pgConn.receiveMessage()
 	if err != nil {
-		mrr.pgConn.contextWatcher.Unwatch()
-		mrr.err = normalizeTimeoutError(mrr.ctx, err)
-		mrr.closed = true
-		mrr.pgConn.asyncClose()
+		mrr.failReceive(err)
 		return nil, mrr.err
 	}
 
@@ -1729,7 +1733,13 @@ func (mrr *MultiResultReader) receiveMessage() (pgproto3.BackendMessage, error) 
 // NextResult returns advances the MultiResultReader to the next result and returns true if a result is available.
 func (mrr *MultiResultReader) NextResult() bool {
 	for !mrr.closed && mrr.err == nil {
-		msg, _ := mrr.pgConn.peekMessage()
+		msg, err := mrr.pgConn.peekMessage()
+		if err != nil {
+			// peekMessage has already retried a buffered timeout. Preserve the
+			// foreground error instead of attempting another receive.
+			mrr.failReceive(err)
+			return false
+		}
 		if _, ok := msg.(*pgproto3.DataRow); ok {
 			if sd := mrr.currentStatementDescription; sd != nil {
 				rr := ResultReader{
@@ -1762,7 +1772,7 @@ func (mrr *MultiResultReader) NextResult() bool {
 			return false
 		}
 
-		msg, err := mrr.receiveMessage()
+		msg, err = mrr.receiveMessage()
 		if err != nil {
 			return false
 		}
