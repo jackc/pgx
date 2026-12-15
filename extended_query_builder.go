@@ -94,6 +94,12 @@ func (eqb *ExtendedQueryBuilder) appendResultFormat(format int16) {
 
 // reset readies eqb to build another query.
 func (eqb *ExtendedQueryBuilder) reset() {
+	// Clear the whole backing array, not just the part covered by the current length: the entries
+	// past the length still hold the slices of earlier queries, and those slices point into
+	// paramValueBytes. Without this, a large parameter stays reachable, and so keeps the old buffer
+	// alive, until a query with more parameters overwrites it.
+	clear(eqb.ParamValues[:cap(eqb.ParamValues)])
+
 	eqb.ParamValues = eqb.ParamValues[0:0]
 	eqb.paramValueBytes = eqb.paramValueBytes[0:0]
 	eqb.ParamFormats = eqb.ParamFormats[0:0]
