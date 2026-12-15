@@ -73,13 +73,12 @@ func (m *RawBackendMessage) WireSize() int {
 }
 
 // ReceiveRaw reads one backend message without decoding its body.
-// It returns a *RawBackendMessage.
 // The message borrows frontend storage until the next call to Receive, PeekMessageType, or ReceiveRaw.
 // Encode appends the original type, length, and body.
 //
 // If the next message is an authentication message, tracing is active, or Receive has a partial
 // message, ReceiveRaw returns [ErrRawReceiveUnavailable] without consuming the pending message.
-func (f *Frontend) ReceiveRaw() (BackendMessage, error) {
+func (f *Frontend) ReceiveRaw() (*RawBackendMessage, error) {
 	if f.tracer != nil || f.partialMsg {
 		return nil, ErrRawReceiveUnavailable
 	}
