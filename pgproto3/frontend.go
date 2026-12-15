@@ -58,6 +58,7 @@ type Frontend struct {
 	maxBodyLen int // maxBodyLen is the maximum length of a message body in octets. If a message body exceeds this length, Receive will return an error.
 	msgType    byte
 	partialMsg bool
+	rawMessage *RawBackendMessage
 	authType   uint32
 }
 
@@ -307,7 +308,8 @@ func translateEOFtoErrUnexpectedEOF(err error) error {
 	return err
 }
 
-// Receive receives a message from the backend. The returned message is only valid until the next call to Receive.
+// Receive receives a message from the backend. The returned message is only valid
+// until the next call to Receive, PeekMessageType, or ReceiveRaw.
 func (f *Frontend) Receive() (BackendMessage, error) {
 	if !f.partialMsg {
 		header, err := f.cr.Next(5)

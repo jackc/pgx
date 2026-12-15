@@ -88,3 +88,12 @@ func (r *chunkReader) Next(n int) (buf []byte, err error) {
 	r.rp += n
 	return buf, nil
 }
+
+// peek reads the next n bytes without consuming them.
+func (r *chunkReader) peek(n int) ([]byte, error) {
+	data, err := r.Next(n)
+	if err == nil {
+		r.rp -= n
+	}
+	return data, err
+}
