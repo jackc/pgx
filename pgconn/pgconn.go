@@ -192,6 +192,7 @@ func buildConnectOneConfigs(ctx context.Context, config *Config) ([]*connectOneC
 			Host:      config.Host,
 			Port:      config.Port,
 			TLSConfig: config.TLSConfig,
+			Password:  config.Password,
 		},
 	}
 	fallbackConfigs = append(fallbackConfigs, config.Fallbacks...)
@@ -201,6 +202,10 @@ func buildConnectOneConfigs(ctx context.Context, config *Config) ([]*connectOneC
 	var allErrors []error
 
 	for _, fb := range fallbackConfigs {
+		password := fb.Password
+		if password == "" {
+			password = config.Password
+		}
 		// skip resolve for unix sockets
 		if isAbsolutePath(fb.Host) {
 			network, address := NetworkAddress(fb.Host, fb.Port)
@@ -209,6 +214,7 @@ func buildConnectOneConfigs(ctx context.Context, config *Config) ([]*connectOneC
 				address:          address,
 				originalHostname: fb.Host,
 				tlsConfig:        fb.TLSConfig,
+				password:         password,
 			})
 
 			continue
@@ -233,6 +239,7 @@ func buildConnectOneConfigs(ctx context.Context, config *Config) ([]*connectOneC
 					address:          address,
 					originalHostname: fb.Host,
 					tlsConfig:        fb.TLSConfig,
+					password:         password,
 				})
 			} else {
 				network, address := NetworkAddress(ip, fb.Port)
@@ -241,6 +248,7 @@ func buildConnectOneConfigs(ctx context.Context, config *Config) ([]*connectOneC
 					address:          address,
 					originalHostname: fb.Host,
 					tlsConfig:        fb.TLSConfig,
+					password:         password,
 				})
 			}
 		}
@@ -326,6 +334,12 @@ func connectPreferred(ctx context.Context, config *Config, connectOneConfigs []*
 func connectOne(ctx context.Context, config *Config, connectConfig *connectOneConfig,
 	ignoreNotPreferredErr bool,
 ) (*PgConn, error) {
+	// Auth paths read config.Password; temporarily use the per-host password
+	// resolved from .pgpass (or the shared Config.Password) for this attempt.
+	savedPassword := config.Password
+	config.Password = connectConfig.password
+	defer func() { config.Password = savedPassword }()
+
 	pgConn := new(PgConn)
 	pgConn.config = config
 	pgConn.cleanupDone = make(chan struct{})
