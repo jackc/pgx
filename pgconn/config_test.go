@@ -1250,6 +1250,7 @@ func assertConfigsEqual(t *testing.T, expected, actual *pgconn.Config, testName 
 		for i := range expected.Fallbacks {
 			assert.Equalf(t, expected.Fallbacks[i].Host, actual.Fallbacks[i].Host, "%s - Fallback %d - Host", testName, i)
 			assert.Equalf(t, expected.Fallbacks[i].Port, actual.Fallbacks[i].Port, "%s - Fallback %d - Port", testName, i)
+			assert.Equalf(t, expected.Fallbacks[i].Password, actual.Fallbacks[i].Password, "%s - Fallback %d - Password", testName, i)
 
 			if assert.Equalf(t, expected.Fallbacks[i].TLSConfig == nil, actual.Fallbacks[i].TLSConfig == nil, "%s - Fallback %d - TLSConfig", testName, i) {
 				if expected.Fallbacks[i].TLSConfig != nil {
@@ -1381,6 +1382,30 @@ func TestParseConfigReadsPgPassfile(t *testing.T) {
 	assert.NoError(t, err)
 
 	assertConfigsEqual(t, expected, actual, "passfile")
+}
+
+func TestParseConfigReadsPgPassfilePerHost(t *testing.T) {
+	skipOnWindows(t)
+	clearPgEnvvars(t)
+
+	tfName := filepath.Join(t.TempDir(), "pgpass")
+	err := os.WriteFile(tfName, []byte(
+		"db-primary:5432:app:app:primary-secret\n"+
+			"db-replica:5432:app:app:replica-secret\n",
+	), 0o600)
+	require.NoError(t, err)
+
+	connString := fmt.Sprintf(
+		"postgres://app@db-primary,db-replica:5432/app?sslmode=disable&passfile=%s",
+		tfName,
+	)
+	actual, err := pgconn.ParseConfig(connString)
+	require.NoError(t, err)
+
+	assert.Equal(t, "primary-secret", actual.Password)
+	require.Len(t, actual.Fallbacks, 1)
+	assert.Equal(t, "db-replica", actual.Fallbacks[0].Host)
+	assert.Equal(t, "replica-secret", actual.Fallbacks[0].Password)
 }
 
 func TestParseConfigReadsPgServiceFile(t *testing.T) {

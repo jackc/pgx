@@ -218,6 +218,7 @@ type FallbackConfig struct {
 	Host      string // host (e.g. localhost) or path to unix domain socket directory (e.g. /private/tmp)
 	Port      uint16
 	TLSConfig *tls.Config // nil disables TLS
+	Password  string      // when set, used for this host instead of Config.Password (e.g. per-host .pgpass)
 }
 
 // connectOneConfig is the configuration for a single attempt to connect to a single host.
@@ -226,6 +227,7 @@ type connectOneConfig struct {
 	address          string
 	originalHostname string      // original hostname before resolving
 	tlsConfig        *tls.Config // nil disables TLS
+	password         string      // password for this host (may differ across .pgpass hosts)
 }
 
 // isAbsolutePath checks if the provided value is an absolute path either
@@ -343,9 +345,6 @@ func NetworkAddress(host string, port uint16) (network, address string) {
 // rejected before any filesystem access occurs.
 //
 // Other known differences with libpq:
-//
-// When multiple hosts are specified, libpq allows them to have different passwords set via the .pgpass file. pgconn
-// does not.
 //
 // URL query parameters that libpq does not recognize cause libpq to fail with an "invalid URI query parameter" error.
 // ParseConfig accepts them: they become runtime parameters or pgx-specific options (e.g. pool_max_conns).
@@ -644,14 +643,30 @@ func ParseConfigWithOptions(connString string, options ParseConfigOptions) (*Con
 	config.Fallbacks = fallbacks[1:]
 	config.SSLNegotiation = settings["sslnegotiation"]
 
-	if config.Password == "" {
+	if config.Password == "" && settings["passfile"] != "" {
 		passfile, err := pgpassfile.ReadPassfile(settings["passfile"])
 		if err == nil {
-			host := config.Host
-			if network, _ := NetworkAddress(config.Host, config.Port); network == "unix" {
-				host = "localhost"
+			lookupHost := func(host string, port uint16) string {
+				if network, _ := NetworkAddress(host, port); network == "unix" {
+					return "localhost"
+				}
+				return host
 			}
-			config.Password = passfile.FindPassword(host, strconv.Itoa(int(config.Port)), config.Database, config.User)
+			config.Password = passfile.FindPassword(
+				lookupHost(config.Host, config.Port),
+				strconv.Itoa(int(config.Port)),
+				config.Database,
+				config.User,
+			)
+			// Match libpq: look up .pgpass per host so each fallback can have its own password.
+			for _, fb := range config.Fallbacks {
+				fb.Password = passfile.FindPassword(
+					lookupHost(fb.Host, fb.Port),
+					strconv.Itoa(int(fb.Port)),
+					config.Database,
+					config.User,
+				)
+			}
 		}
 	}
 
