@@ -31,8 +31,34 @@ func TestTextCodec(t *testing.T) {
 			},
 			{Param: nil, Result: new(pgtype.Text), Test: isExpectedEq(pgtype.Text{})},
 			{Param: "foo", Result: new(string), Test: isExpectedEq("foo")},
+			{Param: "-128", Result: new(int8), Test: isExpectedEq(int8(-128))},
+			{Param: "-32768", Result: new(int16), Test: isExpectedEq(int16(-32768))},
+			{Param: "-2147483648", Result: new(int32), Test: isExpectedEq(int32(-2147483648))},
+			{Param: "-9223372036854775808", Result: new(int64), Test: isExpectedEq(int64(-9223372036854775808))},
+			{Param: "100", Result: new(int), Test: isExpectedEq(100)},
+			{Param: "255", Result: new(uint8), Test: isExpectedEq(uint8(255))},
+			{Param: "65535", Result: new(uint16), Test: isExpectedEq(uint16(65535))},
+			{Param: "4294967295", Result: new(uint32), Test: isExpectedEq(uint32(4294967295))},
+			{Param: "18446744073709551615", Result: new(uint64), Test: isExpectedEq(uint64(18446744073709551615))},
+			{Param: "100", Result: new(uint), Test: isExpectedEq(uint(100))},
+			{Param: "1.5", Result: new(float32), Test: isExpectedEq(float32(1.5))},
+			{Param: "-2.5", Result: new(float64), Test: isExpectedEq(float64(-2.5))},
+			{Param: "1.5", Result: new(pgtype.Numeric), Test: isExpectedEqNumeric(mustParseNumeric(t, "1.5"))},
 			{Param: someFmtStringer{}, Result: new(string), Test: isExpectedEq("some fmt.Stringer")},
 		})
+	}
+}
+
+func TestTextCodecScanNumbers(t *testing.T) {
+	m := pgtype.NewMap()
+	for _, format := range []int16{pgtype.TextFormatCode, pgtype.BinaryFormatCode} {
+		var n int
+		require.NoError(t, m.Scan(pgtype.TextOID, format, []byte("100"), &n))
+		require.Equal(t, 100, n)
+
+		require.Error(t, m.Scan(pgtype.TextOID, format, []byte("128"), new(int8)))
+		require.Error(t, m.Scan(pgtype.TextOID, format, []byte("-1"), new(uint)))
+		require.Error(t, m.Scan(pgtype.TextOID, format, []byte("1e40"), new(float32)))
 	}
 }
 
