@@ -236,6 +236,40 @@ func parseNumericString(str string) (n *big.Int, exp int32, err error) {
 	return accum, exp, nil
 }
 
+// numericTextIntegerPart returns the integer part of src when src is a decimal
+// integer with an optional fractional part consisting only of zeros. ok is
+// false for non-integral or malformed inputs such as "123.01", "123.", or ".00".
+func numericTextIntegerPart(src []byte) ([]byte, bool) {
+	intPart := src
+	if dot := bytes.IndexByte(src, '.'); dot != -1 {
+		frac := src[dot+1:]
+		if len(frac) == 0 {
+			return nil, false
+		}
+		for _, b := range frac {
+			if b != '0' {
+				return nil, false
+			}
+		}
+		intPart = src[:dot]
+	}
+
+	digits := intPart
+	if len(digits) > 0 && (digits[0] == '+' || digits[0] == '-') {
+		digits = digits[1:]
+	}
+	if len(digits) == 0 {
+		return nil, false
+	}
+	for _, b := range digits {
+		if b < '0' || b > '9' {
+			return nil, false
+		}
+	}
+
+	return intPart, true
+}
+
 // nbaseDigitsToInt64 reads up to 4 nbase digits and packs them into an int64.
 // It stops early at digitsLeft or at the end of r, whichever comes first.
 func nbaseDigitsToInt64(r *pgio.Reader, digitsLeft int) (accum int64, digitsRead int) {
@@ -729,12 +763,14 @@ func (NumericCodec) PlanScan(m *Map, oid uint32, format int16, target any) ScanP
 		}
 	case TextFormatCode:
 		switch target.(type) {
+		case *uint, *uintWrapper, *uint64, *uint64Wrapper:
+			return scanPlanTextNumericToUintScanner{}
 		case NumericScanner:
 			return scanPlanTextAnyToNumericScanner{}
 		case Float64Scanner:
 			return scanPlanTextAnyToFloat64Scanner{}
 		case Int64Scanner:
-			return scanPlanTextAnyToInt64Scanner{}
+			return scanPlanTextNumericToInt64Scanner{}
 		}
 	}
 
@@ -921,6 +957,60 @@ func (scanPlanBinaryNumericToTextScanner) Scan(src []byte, dst any) error {
 	}
 
 	return scanner.ScanText(Text{String: string(sbuf), Valid: true})
+}
+
+type scanPlanTextNumericToInt64Scanner struct{}
+
+func (scanPlanTextNumericToInt64Scanner) Scan(src []byte, dst any) error {
+	scanner := dst.(Int64Scanner)
+
+	if src == nil {
+		return scanner.ScanInt64(Int8{})
+	}
+
+	intPart := src
+	if bytes.IndexByte(src, '.') != -1 {
+		var ok bool
+		intPart, ok = numericTextIntegerPart(src)
+		if !ok {
+			// Keep returning the existing strconv error for invalid text.
+			_, err := strconv.ParseInt(string(src), 10, 64)
+			return err
+		}
+	}
+
+	n, err := strconv.ParseInt(string(intPart), 10, 64)
+	if err != nil {
+		return err
+	}
+
+	return scanner.ScanInt64(Int8{Int64: n, Valid: true})
+}
+
+// uint and uint64 wrappers implement NumericScanner so values above MaxInt64 are
+// supported. Validate the text before delegating to the general numeric scanner,
+// which accepts malformed decimal forms such as "123." and ".00".
+type scanPlanTextNumericToUintScanner struct{}
+
+func (scanPlanTextNumericToUintScanner) Scan(src []byte, dst any) error {
+	if src != nil {
+		if _, ok := numericTextIntegerPart(src); !ok {
+			return fmt.Errorf("%s is not a number", src)
+		}
+	}
+
+	switch dst := dst.(type) {
+	case *uint:
+		return scanPlanTextAnyToNumericScanner{}.Scan(src, (*uintWrapper)(dst))
+	case *uintWrapper:
+		return scanPlanTextAnyToNumericScanner{}.Scan(src, dst)
+	case *uint64:
+		return scanPlanTextAnyToNumericScanner{}.Scan(src, (*uint64Wrapper)(dst))
+	case *uint64Wrapper:
+		return scanPlanTextAnyToNumericScanner{}.Scan(src, dst)
+	default:
+		return ErrScanTargetTypeChanged
+	}
 }
 
 // parseNumericInfinityModifier parses the spellings PostgreSQL accepts for a
