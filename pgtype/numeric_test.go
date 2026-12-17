@@ -399,6 +399,332 @@ func TestNumericInt64Valuer(t *testing.T) {
 	}
 }
 
+type numericIntScanTarget struct {
+	name   string
+	newDst func() any
+	value  func(any) string
+}
+
+func numericIntScanTargets() []numericIntScanTarget {
+	return []numericIntScanTarget{
+		{
+			name:   "int",
+			newDst: func() any { return new(int) },
+			value:  func(v any) string { return strconv.Itoa(*v.(*int)) },
+		},
+		{
+			name:   "int8",
+			newDst: func() any { return new(int8) },
+			value:  func(v any) string { return strconv.FormatInt(int64(*v.(*int8)), 10) },
+		},
+		{
+			name:   "int16",
+			newDst: func() any { return new(int16) },
+			value:  func(v any) string { return strconv.FormatInt(int64(*v.(*int16)), 10) },
+		},
+		{
+			name:   "int32",
+			newDst: func() any { return new(int32) },
+			value:  func(v any) string { return strconv.FormatInt(int64(*v.(*int32)), 10) },
+		},
+		{
+			name:   "int64",
+			newDst: func() any { return new(int64) },
+			value:  func(v any) string { return strconv.FormatInt(*v.(*int64), 10) },
+		},
+		{
+			name:   "uint8",
+			newDst: func() any { return new(uint8) },
+			value:  func(v any) string { return strconv.FormatUint(uint64(*v.(*uint8)), 10) },
+		},
+		{
+			name:   "uint16",
+			newDst: func() any { return new(uint16) },
+			value:  func(v any) string { return strconv.FormatUint(uint64(*v.(*uint16)), 10) },
+		},
+		{
+			name:   "uint32",
+			newDst: func() any { return new(uint32) },
+			value:  func(v any) string { return strconv.FormatUint(uint64(*v.(*uint32)), 10) },
+		},
+		{
+			name:   "uint64",
+			newDst: func() any { return new(uint64) },
+			value:  func(v any) string { return strconv.FormatUint(*v.(*uint64), 10) },
+		},
+		{
+			name:   "uint",
+			newDst: func() any { return new(uint) },
+			value:  func(v any) string { return strconv.FormatUint(uint64(*v.(*uint)), 10) },
+		},
+		{
+			name:   "pgtype.Int2",
+			newDst: func() any { return new(pgtype.Int2) },
+			value: func(v any) string {
+				n := v.(*pgtype.Int2)
+				if !n.Valid {
+					return "NULL"
+				}
+				return strconv.FormatInt(int64(n.Int16), 10)
+			},
+		},
+		{
+			name:   "pgtype.Int4",
+			newDst: func() any { return new(pgtype.Int4) },
+			value: func(v any) string {
+				n := v.(*pgtype.Int4)
+				if !n.Valid {
+					return "NULL"
+				}
+				return strconv.FormatInt(int64(n.Int32), 10)
+			},
+		},
+		{
+			name:   "pgtype.Int8",
+			newDst: func() any { return new(pgtype.Int8) },
+			value: func(v any) string {
+				n := v.(*pgtype.Int8)
+				if !n.Valid {
+					return "NULL"
+				}
+				return strconv.FormatInt(n.Int64, 10)
+			},
+		},
+	}
+}
+
+func scanNumericInt(t *testing.T, m *pgtype.Map, format int16, src []byte, target numericIntScanTarget) (string, error) {
+	t.Helper()
+	dst := target.newDst()
+	err := m.Scan(pgtype.NumericOID, format, src, dst)
+	if err != nil {
+		return "", err
+	}
+	return target.value(dst), nil
+}
+
+func mustEncodeNumericBinaryForScanTest(t *testing.T, n pgtype.Numeric) []byte {
+	t.Helper()
+	plan := pgtype.NumericCodec{}.PlanEncode(nil, pgtype.NumericOID, pgtype.BinaryFormatCode, n)
+	require.NotNil(t, plan)
+	buf, err := plan.Encode(n, nil)
+	require.NoError(t, err)
+	return buf
+}
+
+func mustEncodeNumericTextAsBinaryForScanTest(t *testing.T, src string) []byte {
+	t.Helper()
+	return mustEncodeNumericBinaryForScanTest(t, mustParseNumeric(t, src))
+}
+
+func TestNumericScanIntegerTrailingZerosTextAndBinary(t *testing.T) {
+	m := pgtype.NewMap()
+
+	for _, tt := range []struct {
+		src        string
+		want       string
+		signedOnly bool
+	}{
+		{src: "0", want: "0"},
+		{src: "-0", want: "0"},
+		{src: "+5", want: "5"},
+		{src: "5.00", want: "5"},
+		{src: "0.00", want: "0"},
+		{src: "-0.00", want: "0"},
+		{src: "+0.00", want: "0"},
+		{src: "123.000", want: "123"},
+		{src: "-123.00", want: "-123", signedOnly: true},
+		{src: "+123.00", want: "123"},
+		{src: "000123.000", want: "123"},
+		{src: "127.00", want: "127"},
+		{src: "-128.00", want: "-128", signedOnly: true},
+		{src: "42.000000000000000000000000000000", want: "42"},
+	} {
+		t.Run(tt.src, func(t *testing.T) {
+			binarySrc := mustEncodeNumericTextAsBinaryForScanTest(t, tt.src)
+
+			for _, target := range numericIntScanTargets() {
+				if tt.signedOnly && strings.HasPrefix(target.name, "uint") {
+					continue
+				}
+
+				t.Run(target.name, func(t *testing.T) {
+					got, err := scanNumericInt(t, m, pgtype.TextFormatCode, []byte(tt.src), target)
+					require.NoError(t, err)
+					require.Equal(t, tt.want, got)
+
+					got, err = scanNumericInt(t, m, pgtype.BinaryFormatCode, binarySrc, target)
+					require.NoError(t, err)
+					require.Equal(t, tt.want, got)
+				})
+			}
+		})
+	}
+}
+
+func TestNumericScanIntegerBoundsTextAndBinary(t *testing.T) {
+	m := pgtype.NewMap()
+
+	maxInt64PlusOne := new(big.Int).Add(big.NewInt(math.MaxInt64), big.NewInt(1)).String()
+	minInt64MinusOne := new(big.Int).Sub(big.NewInt(math.MinInt64), big.NewInt(1)).String()
+	maxUint64 := strconv.FormatUint(math.MaxUint64, 10)
+	maxUint64PlusOne := new(big.Int).Add(new(big.Int).SetUint64(math.MaxUint64), big.NewInt(1)).String()
+	maxInt := strconv.FormatInt(int64(math.MaxInt), 10)
+	minInt := strconv.FormatInt(int64(math.MinInt), 10)
+	maxIntPlusOne := new(big.Int).Add(big.NewInt(int64(math.MaxInt)), big.NewInt(1)).String()
+	minIntMinusOne := new(big.Int).Sub(big.NewInt(int64(math.MinInt)), big.NewInt(1)).String()
+	maxUint := strconv.FormatUint(uint64(math.MaxUint), 10)
+	maxUintPlusOne := new(big.Int).Add(new(big.Int).SetUint64(uint64(math.MaxUint)), big.NewInt(1)).String()
+
+	allTargets := make(map[string]numericIntScanTarget)
+	for _, target := range numericIntScanTargets() {
+		allTargets[target.name] = target
+	}
+
+	for _, tt := range []struct {
+		targets     []string
+		maxValue    string
+		minValue    string
+		maxPlusOne  string
+		minMinusOne string
+	}{
+		{targets: []string{"int8"}, maxValue: "127", minValue: "-128", maxPlusOne: "128", minMinusOne: "-129"},
+		{targets: []string{"int16", "pgtype.Int2"}, maxValue: "32767", minValue: "-32768", maxPlusOne: "32768", minMinusOne: "-32769"},
+		{targets: []string{"int32", "pgtype.Int4"}, maxValue: "2147483647", minValue: "-2147483648", maxPlusOne: "2147483648", minMinusOne: "-2147483649"},
+		{targets: []string{"int64", "pgtype.Int8"}, maxValue: strconv.FormatInt(math.MaxInt64, 10), minValue: strconv.FormatInt(math.MinInt64, 10), maxPlusOne: maxInt64PlusOne, minMinusOne: minInt64MinusOne},
+		{targets: []string{"int"}, maxValue: maxInt, minValue: minInt, maxPlusOne: maxIntPlusOne, minMinusOne: minIntMinusOne},
+		{targets: []string{"uint8"}, maxValue: strconv.FormatUint(math.MaxUint8, 10), minValue: "0", maxPlusOne: "256", minMinusOne: "-1"},
+		{targets: []string{"uint16"}, maxValue: strconv.FormatUint(math.MaxUint16, 10), minValue: "0", maxPlusOne: "65536", minMinusOne: "-1"},
+		{targets: []string{"uint32"}, maxValue: strconv.FormatUint(math.MaxUint32, 10), minValue: "0", maxPlusOne: "4294967296", minMinusOne: "-1"},
+		{targets: []string{"uint64"}, maxValue: maxUint64, minValue: "0", maxPlusOne: maxUint64PlusOne, minMinusOne: "-1"},
+		{targets: []string{"uint"}, maxValue: maxUint, minValue: "0", maxPlusOne: maxUintPlusOne, minMinusOne: "-1"},
+	} {
+		for _, targetName := range tt.targets {
+			target := allTargets[targetName]
+			t.Run(targetName, func(t *testing.T) {
+				for _, valid := range []struct {
+					name  string
+					value string
+				}{
+					{name: "max", value: tt.maxValue},
+					{name: "min", value: tt.minValue},
+				} {
+					t.Run(valid.name, func(t *testing.T) {
+						src := valid.value + ".00"
+						binarySrc := mustEncodeNumericTextAsBinaryForScanTest(t, src)
+
+						got, err := scanNumericInt(t, m, pgtype.TextFormatCode, []byte(src), target)
+						require.NoError(t, err)
+						require.Equal(t, valid.value, got)
+
+						got, err = scanNumericInt(t, m, pgtype.BinaryFormatCode, binarySrc, target)
+						require.NoError(t, err)
+						require.Equal(t, valid.value, got)
+					})
+				}
+
+				for _, invalid := range []struct {
+					name  string
+					value string
+				}{
+					{name: "max+1", value: tt.maxPlusOne},
+					{name: "min-1", value: tt.minMinusOne},
+				} {
+					t.Run(invalid.name, func(t *testing.T) {
+						src := invalid.value + ".00"
+						binarySrc := mustEncodeNumericTextAsBinaryForScanTest(t, src)
+
+						_, err := scanNumericInt(t, m, pgtype.TextFormatCode, []byte(src), target)
+						require.Error(t, err)
+
+						_, err = scanNumericInt(t, m, pgtype.BinaryFormatCode, binarySrc, target)
+						require.Error(t, err)
+					})
+				}
+			})
+		}
+	}
+}
+
+func TestNumericScanIntegerNonIntegralTextAndBinary(t *testing.T) {
+	m := pgtype.NewMap()
+
+	for _, src := range []string{"123.01", "123.50", "-0.1", "-1.0001", "0.0000000000000000001", "127.01"} {
+		t.Run(src, func(t *testing.T) {
+			binarySrc := mustEncodeNumericTextAsBinaryForScanTest(t, src)
+
+			for _, target := range numericIntScanTargets() {
+				t.Run(target.name, func(t *testing.T) {
+					_, err := scanNumericInt(t, m, pgtype.TextFormatCode, []byte(src), target)
+					require.Error(t, err)
+
+					_, err = scanNumericInt(t, m, pgtype.BinaryFormatCode, binarySrc, target)
+					require.Error(t, err)
+				})
+			}
+		})
+	}
+}
+
+func TestNumericScanIntegerInvalidText(t *testing.T) {
+	m := pgtype.NewMap()
+
+	for _, src := range []string{
+		"NaN",
+		"nan",
+		"Infinity",
+		"infinity",
+		"inf",
+		"-Infinity",
+		"-inf",
+		"",
+		".",
+		"123.",
+		".00",
+		"+.00",
+		"-.00",
+		"12.34.56",
+		" 5",
+		"5 ",
+		"1e2",
+		"1.5e2",
+		"--1",
+		"++1",
+		"1_0",
+		"+",
+		"-",
+		"0x10",
+	} {
+		t.Run(strconv.Quote(src), func(t *testing.T) {
+			for _, target := range numericIntScanTargets() {
+				t.Run(target.name, func(t *testing.T) {
+					_, err := scanNumericInt(t, m, pgtype.TextFormatCode, []byte(src), target)
+					require.Error(t, err)
+				})
+			}
+		})
+	}
+
+	for _, tt := range []struct {
+		name string
+		n    pgtype.Numeric
+	}{
+		{name: "NaN", n: pgtype.Numeric{NaN: true, Valid: true}},
+		{name: "Infinity", n: pgtype.Numeric{InfinityModifier: pgtype.Infinity, Valid: true}},
+		{name: "-Infinity", n: pgtype.Numeric{InfinityModifier: pgtype.NegativeInfinity, Valid: true}},
+	} {
+		t.Run("binary "+tt.name, func(t *testing.T) {
+			binarySrc := mustEncodeNumericBinaryForScanTest(t, tt.n)
+			for _, target := range numericIntScanTargets() {
+				t.Run(target.name, func(t *testing.T) {
+					_, err := scanNumericInt(t, m, pgtype.BinaryFormatCode, binarySrc, target)
+					require.Error(t, err)
+				})
+			}
+		})
+	}
+}
+
 func TestNumericCodecFuzz(t *testing.T) {
 	skipCockroachDB(t, "server formats numeric text format differently")
 
