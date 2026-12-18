@@ -235,3 +235,7 @@ Implementation of the pgx query rewriter to use ':' instead of '@' in named quer
 ### [github.com/kirimatt/goncordia](https://github.com/kirimatt/goncordia)
 
 Background job queue for Go. Its pgx v5 driver enqueues jobs inside a `pgx.Tx`, so a job is committed or rolled back together with the business data.
+
+### [github.com/shubolab/netproxy](https://github.com/shubolab/netproxy)
+
+Routes pgx and pgxpool connections through SOCKS5 and HTTP CONNECT proxies using `DialFunc`, with optional proxy-side DNS resolution.
