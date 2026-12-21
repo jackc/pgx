@@ -8,9 +8,10 @@ import (
 )
 
 // TestExtendedQueryBuilderResetReleasesParams ensures that reset does not leave the parameter
-// slices of the previous query reachable through the backing array of ParamValues. Those slices
-// point into paramValueBytes, so keeping them alive keeps the whole buffer alive for as long as
-// the builder (and therefore the connection reusing it) lives.
+// slices of the previous query reachable through the backing array of ParamValues. Those entries
+// outlive the query they belong to: they keep a caller-provided byte slice pinned, and once
+// paramValueBytes has been reallocated they keep the old buffer alive as well, for as long as the
+// builder (and therefore the connection reusing it) lives.
 func TestExtendedQueryBuilderResetReleasesParams(t *testing.T) {
 	m := pgtype.NewMap()
 

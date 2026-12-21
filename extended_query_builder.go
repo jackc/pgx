@@ -94,7 +94,9 @@ func (eqb *ExtendedQueryBuilder) appendResultFormat(format int16) {
 
 // reset readies eqb to build another query.
 func (eqb *ExtendedQueryBuilder) reset() {
-	// Clear the previous query's parameters so their slices stop keeping paramValueBytes alive.
+	// Clear the previous query's parameters. Stale entries would otherwise keep a
+	// caller-provided byte slice pinned, and keep an old paramValueBytes backing array
+	// alive after the buffer has been reallocated.
 	clear(eqb.ParamValues)
 
 	eqb.ParamValues = eqb.ParamValues[0:0]
