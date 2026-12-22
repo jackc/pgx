@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"reflect"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5/internal/sqlscanner"
@@ -209,7 +210,8 @@ type Map struct {
 
 	reflectTypeToType map[reflect.Type]*Type
 
-	memoizedEncodePlans map[uint32]map[reflect.Type][2]EncodePlan
+	memoizedEncodePlansMu sync.Mutex
+	memoizedEncodePlans   map[uint32]map[reflect.Type][2]EncodePlan
 
 	// TryWrapEncodePlanFuncs is a slice of functions that will wrap a value that cannot be encoded by the Codec. Every
 	// time a wrapper is found the PlanEncode method will be recursively called with the new value. This allows several layers of wrappers
@@ -282,9 +284,7 @@ func (m *Map) RegisterType(t *Type) {
 
 	// Invalidated by type registration
 	m.reflectTypeToType = nil
-	for k := range m.memoizedEncodePlans {
-		delete(m.memoizedEncodePlans, k)
-	}
+	m.clearMemoizedEncodePlans()
 }
 
 // RegisterDefaultPgType registers a mapping of a Go type to a PostgreSQL type name. Typically the data type to be
@@ -295,6 +295,12 @@ func (m *Map) RegisterDefaultPgType(value any, name string) {
 
 	// Invalidated by type registration
 	m.reflectTypeToType = nil
+	m.clearMemoizedEncodePlans()
+}
+
+func (m *Map) clearMemoizedEncodePlans() {
+	m.memoizedEncodePlansMu.Lock()
+	defer m.memoizedEncodePlansMu.Unlock()
 	for k := range m.memoizedEncodePlans {
 		delete(m.memoizedEncodePlans, k)
 	}
@@ -1231,22 +1237,69 @@ func (m *Map) planEncodeDepth(oid uint32, format int16, value any, depth int) En
 		return nil
 	}
 
+	targetReflectType := reflect.TypeOf(value)
+	// Reflection array wrappers share one Go type across every slice or array they
+	// wrap. Memoizing those plans would reuse a []*T or []any plan for [][]T.
+	// See https://github.com/jackc/pgx/issues/2761
+	memoize := !isReflectArrayWrapperType(targetReflectType)
+	if memoize {
+		if plan := m.lookupMemoizedEncodePlan(oid, format, targetReflectType); plan != nil {
+			return plan
+		}
+	}
+
+	plan := m.planEncode(oid, format, value, depth)
+	if memoize && plan != nil {
+		m.storeMemoizedEncodePlan(oid, format, targetReflectType, plan)
+	}
+
+	return plan
+}
+
+func isReflectArrayWrapperType(t reflect.Type) bool {
+	switch t {
+	case anySliceArrayReflectType, ptrAnySliceArrayReflectType,
+		anyMultiDimSliceArrayType, ptrAnyMultiDimSliceArrayType,
+		anyArrayArrayReflectType, ptrAnyArrayArrayReflectType:
+		return true
+	default:
+		return false
+	}
+}
+
+func (m *Map) lookupMemoizedEncodePlan(oid uint32, format int16, typ reflect.Type) EncodePlan {
+	m.memoizedEncodePlansMu.Lock()
+	defer m.memoizedEncodePlansMu.Unlock()
+
+	oidMemo := m.memoizedEncodePlans[oid]
+	if oidMemo == nil {
+		return nil
+	}
+	return oidMemo[typ][format]
+}
+
+func (m *Map) storeMemoizedEncodePlan(oid uint32, format int16, typ reflect.Type, plan EncodePlan) {
+	m.memoizedEncodePlansMu.Lock()
+	defer m.memoizedEncodePlansMu.Unlock()
+
 	oidMemo := m.memoizedEncodePlans[oid]
 	if oidMemo == nil {
 		oidMemo = make(map[reflect.Type][2]EncodePlan)
 		m.memoizedEncodePlans[oid] = oidMemo
 	}
-	targetReflectType := reflect.TypeOf(value)
-	typeMemo := oidMemo[targetReflectType]
-	plan := typeMemo[format]
-	if plan == nil {
-		plan = m.planEncode(oid, format, value, depth)
-		typeMemo[format] = plan
-		oidMemo[targetReflectType] = typeMemo
-	}
-
-	return plan
+	typeMemo := oidMemo[typ]
+	typeMemo[format] = plan
+	oidMemo[typ] = typeMemo
 }
+
+var (
+	anySliceArrayReflectType     = reflect.TypeFor[anySliceArrayReflect]()
+	ptrAnySliceArrayReflectType  = reflect.TypeFor[*anySliceArrayReflect]()
+	anyMultiDimSliceArrayType    = reflect.TypeFor[anyMultiDimSliceArray]()
+	ptrAnyMultiDimSliceArrayType = reflect.TypeFor[*anyMultiDimSliceArray]()
+	anyArrayArrayReflectType     = reflect.TypeFor[anyArrayArrayReflect]()
+	ptrAnyArrayArrayReflectType  = reflect.TypeFor[*anyArrayArrayReflect]()
+)
 
 func (m *Map) planEncode(oid uint32, format int16, value any, depth int) EncodePlan {
 	if format == TextFormatCode {
