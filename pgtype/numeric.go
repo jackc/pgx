@@ -734,7 +734,7 @@ func (NumericCodec) PlanScan(m *Map, oid uint32, format int16, target any) ScanP
 		case Float64Scanner:
 			return scanPlanTextAnyToFloat64Scanner{}
 		case Int64Scanner:
-			return scanPlanTextAnyToInt64Scanner{}
+			return scanPlanTextNumericToInt64Scanner{}
 		}
 	}
 
@@ -883,6 +883,34 @@ func (scanPlanBinaryNumericToInt64Scanner) Scan(src []byte, dst any) error {
 	var n Numeric
 
 	err := scanPlanBinaryNumericToNumericScanner{}.Scan(src, &n)
+	if err != nil {
+		return err
+	}
+
+	bigInt, err := n.toBigInt()
+	if err != nil {
+		return err
+	}
+
+	if !bigInt.IsInt64() {
+		return fmt.Errorf("%v is out of range for int64", bigInt)
+	}
+
+	return scanner.ScanInt64(Int8{Int64: bigInt.Int64(), Valid: true})
+}
+
+type scanPlanTextNumericToInt64Scanner struct{}
+
+func (scanPlanTextNumericToInt64Scanner) Scan(src []byte, dst any) error {
+	scanner := dst.(Int64Scanner)
+
+	if src == nil {
+		return scanner.ScanInt64(Int8{})
+	}
+
+	var n Numeric
+
+	err := scanPlanTextAnyToNumericScanner{}.Scan(src, &n)
 	if err != nil {
 		return err
 	}
