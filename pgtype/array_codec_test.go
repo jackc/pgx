@@ -619,6 +619,42 @@ func TestArrayCodecEncodeMultipleDimensions(t *testing.T) {
 	})
 }
 
+func TestArrayCodecEncodeMultipleDimensionsAfterFlatSlice(t *testing.T) {
+	f := 3.0
+	for _, format := range []struct {
+		name string
+		code int16
+	}{
+		{"binary", pgtype.BinaryFormatCode},
+		{"text", pgtype.TextFormatCode},
+	} {
+		for _, flat := range []struct {
+			name  string
+			value any
+		}{
+			{"pointers", []*float64{&f, nil}},
+			{"interfaces", []any{f, nil}},
+		} {
+			t.Run(format.name+"/"+flat.name, func(t *testing.T) {
+				m := pgtype.NewMap()
+				flatBuf, err := m.Encode(pgtype.Float8ArrayOID, format.code, flat.value, nil)
+				require.NoError(t, err)
+
+				want := [][]float64{{3, 4}, {5, 6}}
+				buf, err := m.Encode(pgtype.Float8ArrayOID, format.code, want, nil)
+				require.NoError(t, err)
+				var got [][]float64
+				require.NoError(t, m.Scan(pgtype.Float8ArrayOID, format.code, buf, &got))
+				require.Equal(t, want, got)
+
+				buf, err = m.Encode(pgtype.Float8ArrayOID, format.code, flat.value, nil)
+				require.NoError(t, err)
+				require.Equal(t, flatBuf, buf)
+			})
+		}
+	}
+}
+
 func TestArrayCodecEncodeMultipleDimensionsRagged(t *testing.T) {
 	skipCockroachDB(t, "Server does not support nested arrays (https://github.com/cockroachdb/cockroach/issues/36815)")
 

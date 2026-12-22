@@ -1231,6 +1231,14 @@ func (m *Map) planEncodeDepth(oid uint32, format int16, value any, depth int) En
 		return nil
 	}
 
+	// These wrappers can hold slices with different element types even though
+	// their own types are the same. Cache the plan for the original slice,
+	// not for these intermediate wrappers.
+	switch value.(type) {
+	case anySliceArrayReflect, *anyMultiDimSliceArray:
+		return m.planEncode(oid, format, value, depth)
+	}
+
 	oidMemo := m.memoizedEncodePlans[oid]
 	if oidMemo == nil {
 		oidMemo = make(map[reflect.Type][2]EncodePlan)
