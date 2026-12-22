@@ -10,6 +10,9 @@ import (
 )
 
 // SafeToRetry checks if the err is guaranteed to have occurred before sending any data to the server.
+// A false result means that guarantee is unavailable. It does not determine whether the statement
+// was executed or whether retrying it would be safe for the application (for example, an idempotent query).
+// For errors reported by PostgreSQL, use errors.As to get a [*PgError] and inspect its SQLState.
 func SafeToRetry(err error) bool {
 	var retryableErr interface{ SafeToRetry() bool }
 	if errors.As(err, &retryableErr) {

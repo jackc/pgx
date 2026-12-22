@@ -1,11 +1,31 @@
 package pgconn_test
 
 import (
+	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/assert"
 )
+
+func ExamplePgError_SQLState() {
+	// A server error, possibly wrapped by application code.
+	err := fmt.Errorf("query failed: %w", &pgconn.PgError{
+		Code:    "23505",
+		Message: "duplicate key value violates unique constraint",
+	})
+
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		fmt.Println(pgErr.SQLState())
+	}
+	fmt.Println(pgconn.SafeToRetry(err))
+
+	// Output:
+	// 23505
+	// false
+}
 
 func TestConfigError(t *testing.T) {
 	tests := []struct {
