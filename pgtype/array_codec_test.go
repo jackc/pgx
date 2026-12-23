@@ -629,6 +629,47 @@ func TestArrayCodecEncodeMultipleDimensionsRagged(t *testing.T) {
 	})
 }
 
+// https://github.com/jackc/pgx/issues/2761
+func TestArrayCodecEncodePlanMemoization(t *testing.T) {
+	f := 3.0
+
+	formats := []struct {
+		name string
+		code int16
+	}{
+		{name: "binary", code: pgtype.BinaryFormatCode},
+		{name: "text", code: pgtype.TextFormatCode},
+	}
+
+	tests := []struct {
+		name   string
+		first  any
+		second any
+	}{
+		{name: "pointer slice then multi-dimensional slice", first: []*float64{&f}, second: [][]float64{{3}}},
+		{name: "any slice then multi-dimensional slice", first: []any{f}, second: [][]float64{{3}}},
+		{name: "multi-dimensional slice then pointer slice", first: [][]float64{{3}}, second: []*float64{&f}},
+	}
+
+	for _, format := range formats {
+		for _, tt := range tests {
+			t.Run(tt.name+"/"+format.name, func(t *testing.T) {
+				m := pgtype.NewMap()
+				_, err := m.Encode(pgtype.Float8ArrayOID, format.code, tt.first, nil)
+				require.NoError(t, err)
+
+				got, err := m.Encode(pgtype.Float8ArrayOID, format.code, tt.second, nil)
+				require.NoError(t, err)
+
+				want, err := pgtype.NewMap().Encode(pgtype.Float8ArrayOID, format.code, tt.second, nil)
+				require.NoError(t, err)
+
+				require.Equal(t, want, got)
+			})
+		}
+	}
+}
+
 // https://github.com/jackc/pgx/issues/1494
 func TestArrayCodecDecodeTextArrayWithTextOfNULL(t *testing.T) {
 	defaultConnTestRunner.RunTest(context.Background(), t, func(ctx context.Context, t testing.TB, conn *pgx.Conn) {

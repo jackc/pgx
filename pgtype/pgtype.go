@@ -1231,6 +1231,15 @@ func (m *Map) planEncodeDepth(oid uint32, format int16, value any, depth int) En
 		return nil
 	}
 
+	// These reflection wrappers erase the element type of the value they wrap. A plan memoized under the wrapper's
+	// own reflect.Type would be reused for values with a different element type. For example, the one-dimensional
+	// plan built for []*float64 would be reused for [][]float64 instead of falling through to the multi-dimensional
+	// wrapper. Skip the cache for them; concrete caller types are still memoized.
+	switch value.(type) {
+	case anySliceArrayReflect, anyArrayArrayReflect, *anyMultiDimSliceArray:
+		return m.planEncode(oid, format, value, depth)
+	}
+
 	oidMemo := m.memoizedEncodePlans[oid]
 	if oidMemo == nil {
 		oidMemo = make(map[reflect.Type][2]EncodePlan)
