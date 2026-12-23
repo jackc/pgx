@@ -14,6 +14,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/internal/pgmock"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgproto3"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jackc/pgx/v5/pgxtest"
@@ -1708,6 +1709,59 @@ func TestPoolAcquireCanceledDuringStalledPing(t *testing.T) {
 			})
 		})
 	}
+}
+
+// https://github.com/jackc/pgx/issues/2451
+func TestPoolAcquirePreservesFinalPingError(t *testing.T) {
+	t.Parallel()
+
+	var dialCount atomic.Int32
+	serverDone := make(chan error, 2)
+
+	config, err := pgxpool.ParseConfig("host=127.0.0.1 sslmode=disable")
+	require.NoError(t, err)
+	config.MaxConns = 1
+	config.HealthCheckPeriod = time.Hour
+	config.ShouldPing = func(context.Context, pgxpool.ShouldPingParams) bool { return true }
+	config.ConnConfig.DialFunc = func(context.Context, string, string) (net.Conn, error) {
+		attempt := dialCount.Add(1)
+		client, server := net.Pipe()
+		go func() {
+			defer server.Close()
+			backend := pgproto3.NewBackend(server, server)
+			script := pgmock.Script{Steps: append(pgmock.AcceptUnauthenticatedConnRequestSteps(),
+				pgmock.ExpectAnyMessage(&pgproto3.Query{}),
+				pgmock.SendMessage(&pgproto3.ErrorResponse{
+					Severity: "ERROR",
+					Code:     "08006",
+					Message:  fmt.Sprintf("failure on ping %d", attempt),
+				}),
+				pgmock.SendMessage(&pgproto3.ReadyForQuery{TxStatus: 'I'}),
+			)}
+			serverDone <- script.Run(backend)
+		}()
+		return client, nil
+	}
+
+	pool, err := pgxpool.NewWithConfig(context.Background(), config)
+	require.NoError(t, err)
+	defer pool.Close()
+
+	conn, err := pool.Acquire(context.Background())
+	if conn != nil {
+		conn.Release()
+	}
+	require.Nil(t, conn)
+	require.Equal(t, int32(2), dialCount.Load())
+	for range 2 {
+		require.NoError(t, <-serverDone)
+	}
+	require.ErrorContains(t, err, "too many failed attempts acquiring connection")
+
+	var pgErr *pgconn.PgError
+	require.ErrorAs(t, err, &pgErr)
+	require.Equal(t, "08006", pgErr.Code)
+	require.Equal(t, "failure on ping 2", pgErr.Message)
 }
 
 func TestPoolCollectRowsStructAndRowPlan(t *testing.T) {

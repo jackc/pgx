@@ -3,6 +3,7 @@ package pgxpool
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math/rand/v2"
 	"runtime"
 	"strconv"
@@ -643,7 +644,7 @@ func (p *Pool) Acquire(ctx context.Context) (c *Conn, err error) {
 	// Try to acquire from the connection pool up to maxConns + 1 times, so that
 	// any that fatal errors would empty the pool and still at least try 1 fresh
 	// connection.
-	for range int(p.maxConns) + 1 {
+	for retriesLeft := p.maxConns; retriesLeft >= 0; retriesLeft-- {
 		res, err := p.p.Acquire(ctx)
 		if err != nil {
 			return nil, err
@@ -683,6 +684,9 @@ func (p *Pool) Acquire(ctx context.Context) (c *Conn, err error) {
 			case err := <-pingErrChan:
 				if err != nil {
 					res.Destroy()
+					if retriesLeft == 0 {
+						return nil, fmt.Errorf("pgxpool: too many failed attempts acquiring connection: ping failed: %w", err)
+					}
 					continue
 				}
 			case <-ctx.Done():
