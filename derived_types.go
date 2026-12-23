@@ -14,106 +14,38 @@ import (
 buildLoadDerivedTypesSQL generates the correct query for retrieving type information.
 
 	pgVersion: the major version of the PostgreSQL server
+	typeNames: the names of the types to load. If nil, load all types.
 */
-func buildLoadDerivedTypesSQL(pgVersion int64) string {
+func buildLoadDerivedTypesSQL(pgVersion int64, typeNames []string) string {
 	supportsMultirange := (pgVersion >= 14)
+	var typeNamesClause string
+
+	if typeNames == nil {
+		// This should not occur; this will not return any types
+		typeNamesClause = "= ''"
+	} else {
+		typeNamesClause = "= ANY($1::text[])"
+	}
 	parts := make([]string, 0, 10)
 
 	// Each of the type names provided might be found in pg_class or pg_type.
-	// Raw exact names are matched before parsed names and folded fallback names for the same input.
+	// Additionally, it may or may not include a schema portion.
 	parts = append(parts, `
 WITH RECURSIVE
-input_names(raw_name, exact_schema, exact_type, folded_schema, folded_type) AS (
-    SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[])
-),
-resolved_input_names(input_name, schema_name, type_name, use_raw) AS (
-    SELECT i.raw_name,
-           CASE WHEN name_match.has_exact THEN i.exact_schema ELSE i.folded_schema END,
-           CASE WHEN name_match.has_exact THEN i.exact_type ELSE i.folded_type END,
-           name_match.has_raw
-    FROM input_names i
-    CROSS JOIN LATERAL (
-        SELECT (
-            EXISTS (
-                SELECT 1
-                FROM pg_catalog.pg_class
-                WHERE pg_catalog.pg_table_is_visible(pg_class.oid)
-                  AND pg_class.reltype <> 0
-                  AND pg_class.relname = i.raw_name
-            )
-            OR EXISTS (
-                SELECT 1
-                FROM pg_catalog.pg_class
-                JOIN pg_catalog.pg_namespace n ON n.oid = pg_class.relnamespace
-                WHERE pg_class.reltype <> 0
-                  AND n.nspname || '.' || pg_class.relname = i.raw_name
-            )
-            OR EXISTS (
-                SELECT 1
-                FROM pg_catalog.pg_type
-                WHERE pg_type.typname = i.raw_name
-            )
-            OR EXISTS (
-                SELECT 1
-                FROM pg_catalog.pg_type
-                JOIN pg_catalog.pg_namespace n ON n.oid = pg_type.typnamespace
-                WHERE n.nspname || '.' || pg_type.typname = i.raw_name
-            )
-        ) AS has_raw,
-        (
-            EXISTS (
-                SELECT 1
-                FROM pg_catalog.pg_class
-                WHERE i.exact_schema = ''
-                  AND pg_catalog.pg_type_is_visible(pg_class.reltype)
-                  AND pg_class.reltype <> 0
-                  AND pg_class.relname = i.exact_type
-            )
-            OR EXISTS (
-                SELECT 1
-                FROM pg_catalog.pg_class
-                JOIN pg_catalog.pg_namespace n ON n.oid = pg_class.relnamespace
-                WHERE i.exact_schema <> ''
-                  AND pg_class.reltype <> 0
-                  AND n.nspname = i.exact_schema
-                  AND pg_class.relname = i.exact_type
-            )
-            OR EXISTS (
-                SELECT 1
-                FROM pg_catalog.pg_type
-                WHERE i.exact_schema = ''
-                  AND pg_catalog.pg_type_is_visible(pg_type.oid)
-                  AND pg_type.typname = i.exact_type
-            )
-            OR EXISTS (
-                SELECT 1
-                FROM pg_catalog.pg_type
-                JOIN pg_catalog.pg_namespace n ON n.oid = pg_type.typnamespace
-                WHERE i.exact_schema <> ''
-                  AND n.nspname = i.exact_schema
-                  AND pg_type.typname = i.exact_type
-            )
-        ) AS has_exact
-    ) name_match
-),
 -- find the OIDs in pg_class which match one of the provided type names
 selected_classes(oid,reltype) AS (
     -- this query uses the namespace search path, so will match type names without a schema prefix
     SELECT pg_class.oid, pg_class.reltype
-    FROM resolved_input_names i
-    JOIN pg_catalog.pg_class ON (
-        (i.use_raw AND pg_catalog.pg_table_is_visible(pg_class.oid) AND pg_class.relname = i.input_name)
-        OR (NOT i.use_raw AND i.schema_name = '' AND pg_catalog.pg_type_is_visible(pg_class.reltype) AND pg_class.relname = i.type_name)
-      )
-UNION ALL
-    -- this query matches schema-qualified raw input exactly, or the parsed schema prefix when raw did not match
-    SELECT pg_class.oid, pg_class.reltype
     FROM pg_catalog.pg_class
-    JOIN pg_catalog.pg_namespace n ON n.oid = pg_class.relnamespace
-    JOIN resolved_input_names i ON (
-        (i.use_raw AND n.nspname || '.' || pg_class.relname = i.input_name)
-        OR (NOT i.use_raw AND i.schema_name <> '' AND n.nspname = i.schema_name AND pg_class.relname = i.type_name)
-    )
+        LEFT JOIN pg_catalog.pg_namespace n ON n.oid = pg_class.relnamespace
+    WHERE pg_catalog.pg_table_is_visible(pg_class.oid)
+      AND relname `, typeNamesClause, `
+UNION ALL
+    -- this query will only match type names which include the schema prefix
+    SELECT pg_class.oid, pg_class.reltype
+    FROM pg_class
+    INNER JOIN pg_namespace ON (pg_class.relnamespace = pg_namespace.oid)
+    WHERE nspname || '.' || relname `, typeNamesClause, `
 ),
 selected_types(oid) AS (
     -- collect the OIDs from pg_types which correspond to the selected classes
@@ -122,19 +54,10 @@ selected_types(oid) AS (
 UNION ALL
     -- as well as any other type names which match our criteria
     SELECT pg_type.oid
-    FROM resolved_input_names i
-    JOIN pg_catalog.pg_type ON (
-        (i.use_raw AND pg_type.typname = i.input_name)
-        OR (NOT i.use_raw AND i.schema_name = '' AND pg_catalog.pg_type_is_visible(pg_type.oid) AND pg_type.typname = i.type_name)
-    )
-UNION ALL
-    SELECT pg_type.oid
-    FROM pg_catalog.pg_type
-    JOIN pg_catalog.pg_namespace n ON n.oid = pg_type.typnamespace
-    JOIN resolved_input_names i ON (
-        (i.use_raw AND n.nspname || '.' || pg_type.typname = i.input_name)
-        OR (NOT i.use_raw AND i.schema_name <> '' AND n.nspname = i.schema_name AND pg_type.typname = i.type_name)
-    )
+    FROM pg_type
+    LEFT OUTER JOIN pg_namespace ON (pg_type.typnamespace = pg_namespace.oid)
+    WHERE typname `, typeNamesClause, `
+        OR nspname || '.' || typname `, typeNamesClause, `
 ),
 -- this builds a parent/child mapping of objects, allowing us to know
 -- all the child (ie: dependent) types that a parent (type) requires
@@ -231,121 +154,84 @@ SELECT typname,
 	}
 	parts = append(parts, `
         attnames, atttypids
-    ORDER BY MAX(depth) desc, typname;`)
+    -- the last type registered under an unqualified name wins, so put the visible one last
+    ORDER BY MAX(depth) desc, pg_catalog.pg_type_is_visible(pg_type.oid), typname;`)
 	return strings.Join(parts, "")
 }
 
-type loadTypeNameParts struct {
-	exactSchema  string
-	exactType    string
-	foldedSchema string
-	foldedType   string
-}
+// foldTypeNamesSQL finds the types that SQL would use for the names in $1. It skips a name that
+// is already the exact name of a type in the search path or of a schema-qualified type.
+//
+// This is not part of the main query because the planner overestimates that one so much that
+// PostgreSQL compiles all of it with JIT, including the parts that never run.
+const foldTypeNamesSQL = `
+WITH exact_names(name) AS (
+    SELECT typname::text
+    FROM pg_type
+    WHERE typname = ANY($1::text[])
+      AND pg_catalog.pg_type_is_visible(oid)
+UNION ALL
+    SELECT nspname || '.' || typname
+    FROM pg_type
+    INNER JOIN pg_namespace ON (pg_type.typnamespace = pg_namespace.oid)
+    WHERE nspname || '.' || typname = ANY($1::text[])
+)
+SELECT i.name, nspname || '.' || typname
+FROM (
+    -- parse_ident folds case the way the server does, and the cast to name truncates long names
+    SELECT name, parse_ident(name)::name[] AS ident
+    FROM unnest($1::text[]) AS name
+    WHERE name NOT IN (SELECT name FROM exact_names)
+) i
+INNER JOIN pg_type ON (pg_type.typname = i.ident[cardinality(i.ident)])
+INNER JOIN pg_namespace ON (pg_type.typnamespace = pg_namespace.oid)
+WHERE CASE cardinality(i.ident)
+    WHEN 1 THEN pg_catalog.pg_type_is_visible(pg_type.oid)
+    ELSE nspname = i.ident[1]
+END`
 
-func foldASCIIUpper(b byte) byte {
-	if b >= 'A' && b <= 'Z' {
-		return b + ('a' - 'A')
-	}
-	return b
-}
+// sqlTypeNameRegexp matches an optionally schema-qualified SQL type name with each part
+// unquoted or quoted. parse_ident raises an error for anything else.
+var sqlTypeNameRegexp = regexp.MustCompile(`^(?:(?:[A-Za-z_\x{80}-\x{10FFFF}][A-Za-z0-9_$\x{80}-\x{10FFFF}]*|"(?:[^"]|"")+")\.)?(?:[A-Za-z_\x{80}-\x{10FFFF}][A-Za-z0-9_$\x{80}-\x{10FFFF}]*|"(?:[^"]|"")+")$`)
 
-func isUnquotedIdentifierStart(b byte) bool {
-	return b == '_' || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b >= 0x80
-}
+// foldedTypeNameRegexp matches names that are the same after folding and truncation.
+var foldedTypeNameRegexp = regexp.MustCompile(`^[a-z0-9_$.]{1,63}$`)
 
-func isUnquotedIdentifierContinue(b byte) bool {
-	return isUnquotedIdentifierStart(b) || (b >= '0' && b <= '9') || b == '$'
-}
-
-// parseLoadTypeName splits a possibly schema-qualified type name and removes
-// SQL identifier quotes. Unquoted portions fold ASCII A-Z only, matching
-// PostgreSQL's identifier folding. Quoted portions are case-sensitive.
-func parseLoadTypeName(typeName string) (loadTypeNameParts, bool) {
-	var exactParts []string
-	var foldedParts []string
-	pos := 0
-
-	for {
-		if pos >= len(typeName) {
-			return loadTypeNameParts{}, false
+// foldTypeNames returns typeNames with each name that only matches a type when it is read as an
+// SQL identifier replaced by the schema-qualified catalog name of that type.
+func (c *Conn) foldTypeNames(ctx context.Context, typeNames []string) ([]string, error) {
+	var candidates []string
+	for _, typeName := range typeNames {
+		if !foldedTypeNameRegexp.MatchString(typeName) && sqlTypeNameRegexp.MatchString(typeName) {
+			candidates = append(candidates, typeName)
 		}
+	}
+	if len(candidates) == 0 {
+		return typeNames, nil
+	}
 
-		var exact strings.Builder
-		var folded strings.Builder
-		if typeName[pos] == '"' {
-			pos++
-			closed := false
-			for pos < len(typeName) {
-				c := typeName[pos]
-				if c == '"' {
-					if pos+1 < len(typeName) && typeName[pos+1] == '"' {
-						exact.WriteByte('"')
-						folded.WriteByte('"')
-						pos += 2
-						continue
-					}
-					closed = true
-					pos++
-					break
-				}
-				exact.WriteByte(c)
-				folded.WriteByte(c)
-				pos++
-			}
-			if !closed || exact.Len() == 0 {
-				return loadTypeNameParts{}, false
-			}
-			if pos < len(typeName) && typeName[pos] != '.' {
-				return loadTypeNameParts{}, false
-			}
-		} else {
-			partStart := pos
-			for pos < len(typeName) && typeName[pos] != '.' {
-				c := typeName[pos]
-				if c == '"' {
-					return loadTypeNameParts{}, false
-				}
-				if pos == partStart {
-					if !isUnquotedIdentifierStart(c) {
-						return loadTypeNameParts{}, false
-					}
-				} else if !isUnquotedIdentifierContinue(c) {
-					return loadTypeNameParts{}, false
-				}
-				exact.WriteByte(c)
-				folded.WriteByte(foldASCIIUpper(c))
-				pos++
-			}
-			if exact.Len() == 0 {
-				return loadTypeNameParts{}, false
-			}
+	rows, err := c.Query(ctx, foldTypeNamesSQL, QueryResultFormats{TextFormatCode}, candidates)
+	if err != nil {
+		return nil, err
+	}
+	catalogNames := make(map[string]string)
+	var typeName, catalogName string
+	_, err = ForEachRow(rows, []any{&typeName, &catalogName}, func() error {
+		catalogNames[typeName] = catalogName
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	folded := make([]string, len(typeNames))
+	for i, typeName := range typeNames {
+		folded[i] = typeName
+		if catalogName, ok := catalogNames[typeName]; ok {
+			folded[i] = catalogName
 		}
-
-		exactParts = append(exactParts, exact.String())
-		foldedParts = append(foldedParts, folded.String())
-		if pos == len(typeName) {
-			break
-		}
-		pos++
 	}
-
-	if len(exactParts) > 2 {
-		return loadTypeNameParts{}, false
-	}
-
-	if len(exactParts) == 2 {
-		return loadTypeNameParts{
-			exactSchema:  exactParts[0],
-			exactType:    exactParts[1],
-			foldedSchema: foldedParts[0],
-			foldedType:   foldedParts[1],
-		}, true
-	}
-
-	return loadTypeNameParts{
-		exactType:  exactParts[0],
-		foldedType: foldedParts[0],
-	}, true
+	return folded, nil
 }
 
 type derivedTypeInfo struct {
@@ -366,31 +252,26 @@ func parseTypeDelimiter(typdelim string) byte {
 // information to register the named types, as well as any other types directly
 // or indirectly required to complete the registration.
 // The result of this call can be passed into RegisterTypes to complete the process.
+//
+// A name matches a type with exactly that name in the catalog. If there is none in the search
+// path, it is read as an SQL identifier, so COLOR loads the type created by "create type COLOR".
+// That takes one more small query, which is skipped when all names are plain lowercase names.
 func (c *Conn) LoadTypes(ctx context.Context, typeNames []string) ([]*pgtype.Type, error) {
 	m := c.TypeMap()
 	if len(typeNames) == 0 {
 		return nil, fmt.Errorf("No type names were supplied.")
 	}
 
-	exactSchemas := make([]string, len(typeNames))
-	exactTypes := make([]string, len(typeNames))
-	foldedSchemas := make([]string, len(typeNames))
-	foldedTypes := make([]string, len(typeNames))
-	for i, typeName := range typeNames {
-		parts, valid := parseLoadTypeName(typeName)
-		if valid {
-			exactSchemas[i] = parts.exactSchema
-			exactTypes[i] = parts.exactType
-			foldedSchemas[i] = parts.foldedSchema
-			foldedTypes[i] = parts.foldedType
-		}
+	typeNames, err := c.foldTypeNames(ctx, typeNames)
+	if err != nil {
+		return nil, fmt.Errorf("While folding type names: %w", err)
 	}
 
 	// Disregard server version errors. This will result in
 	// the SQL not support recent structures such as multirange
 	serverVersion, _ := serverVersion(c)
-	sql := buildLoadDerivedTypesSQL(serverVersion)
-	rows, err := c.Query(ctx, sql, QueryResultFormats{TextFormatCode}, typeNames, exactSchemas, exactTypes, foldedSchemas, foldedTypes)
+	sql := buildLoadDerivedTypesSQL(serverVersion, typeNames)
+	rows, err := c.Query(ctx, sql, QueryResultFormats{TextFormatCode}, typeNames)
 	if err != nil {
 		return nil, fmt.Errorf("While generating load types query: %w", err)
 	}
