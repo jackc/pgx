@@ -91,6 +91,11 @@ type PgConn struct {
 
 	config *Config
 
+	// password for this connection attempt. It usually equals config.Password,
+	// but a multi-host connection can use a per-host .pgpass password for a
+	// fallback host (see FallbackConfig.Password).
+	password string
+
 	status byte // One of connStatus* constants
 
 	bufferingReceive    bool
@@ -334,14 +339,9 @@ func connectPreferred(ctx context.Context, config *Config, connectOneConfigs []*
 func connectOne(ctx context.Context, config *Config, connectConfig *connectOneConfig,
 	ignoreNotPreferredErr bool,
 ) (*PgConn, error) {
-	// Auth paths read config.Password; temporarily use the per-host password
-	// resolved from .pgpass (or the shared Config.Password) for this attempt.
-	savedPassword := config.Password
-	config.Password = connectConfig.password
-	defer func() { config.Password = savedPassword }()
-
 	pgConn := new(PgConn)
 	pgConn.config = config
+	pgConn.password = connectConfig.password
 	pgConn.cleanupDone = make(chan struct{})
 	pgConn.customData = make(map[string]any)
 
@@ -510,7 +510,7 @@ func connectOne(ctx context.Context, config *Config, connectConfig *connectOneCo
 			if err := requireAuthPolicy.check(authMethodPassword); err != nil {
 				return requireAuthFail(err)
 			}
-			err = pgConn.txPasswordMessage(pgConn.config.Password)
+			err = pgConn.txPasswordMessage(pgConn.password)
 			if err != nil {
 				pgConn.conn.Close()
 				return nil, newPerDialConnectError("failed to write password message", err)
@@ -520,7 +520,7 @@ func connectOne(ctx context.Context, config *Config, connectConfig *connectOneCo
 			if err := requireAuthPolicy.check(authMethodMD5); err != nil {
 				return requireAuthFail(err)
 			}
-			digestedPassword := "md5" + hexMD5(hexMD5(pgConn.config.Password+pgConn.config.User)+string(msg.Salt[:]))
+			digestedPassword := "md5" + hexMD5(hexMD5(pgConn.password+pgConn.config.User)+string(msg.Salt[:]))
 			err = pgConn.txPasswordMessage(digestedPassword)
 			if err != nil {
 				pgConn.conn.Close()
