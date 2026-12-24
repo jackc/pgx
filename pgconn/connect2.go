@@ -269,7 +269,7 @@ func (s *connectScheduler) resolveHost(ctx context.Context, h *logicalHost) (net
 		return "tcp", []string{h.address}, nil
 	case isAbsolutePath(h.name) || strings.HasPrefix(h.name, "@"):
 		return "unix", []string{h.name + "/.s.PGSQL." + strconv.Itoa(int(h.port))}, nil
-	case net.ParseIP(h.name) != nil:
+	case isIPAddress(h.name):
 		return "tcp", []string{h.name}, nil
 	}
 	addresses, err = s.lookup(ctx, h.name)

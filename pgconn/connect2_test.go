@@ -182,6 +182,27 @@ func TestConnect2LazyHostsAndHostaddr(t *testing.T) {
 	require.Equal(t, []string{"first"}, lookups)
 }
 
+func TestConnect2IPv6Zone(t *testing.T) {
+	connect2TestEnv(t)
+	for _, input := range []string{
+		"hostaddr=fe80::1%eth0 user=test sslmode=disable",
+		"host=db.example hostaddr=fe80::1%eth0 user=test sslmode=disable",
+		"host=fe80::1%eth0 user=test sslmode=disable",
+		"postgres://test@/?hostaddr=fe80::1%25eth0&sslmode=disable",
+	} {
+		t.Run(input, func(t *testing.T) {
+			ctx := connect2Context(t)
+			s := connect2Fixture(t, pgmock.ConnectionScript{Address: "[fe80::1%eth0]:5432", Run: connect2OK()})
+			c, err := Connect2(ctx, input, ConnectOptions2{DialFunc: s.Dial, LookupFunc: func(context.Context, string) ([]string, error) {
+				t.Error("numeric address performed DNS")
+				return nil, errors.New("DNS")
+			}})
+			require.NoError(t, err)
+			require.NoError(t, c.Close(ctx))
+		})
+	}
+}
+
 func TestConnect2PreferRefusalUsesSameSocket(t *testing.T) {
 	connect2TestEnv(t)
 	s := connect2Fixture(t, pgmock.ConnectionScript{Run: func(c net.Conn) error {
@@ -631,7 +652,7 @@ func TestConnect2UnknownKeyDiagnostics(t *testing.T) {
 
 func TestConnect2InputValidationBeforeIO(t *testing.T) {
 	connect2TestEnv(t)
-	for _, input := range []string{"service=missing search_path=secret", "host=a hostaddr=192.0.2.1,192.0.2.2", "hostaddr=not-an-ip", "sslmode=invalid", "sslnegotiation=invalid", "sslnegotiation=direct sslmode=prefer", "sslrootcert=system sslmode=require", "keepalives=invalid"} {
+	for _, input := range []string{"service=missing search_path=secret", "host=a hostaddr=192.0.2.1,192.0.2.2", "hostaddr=not-an-ip", "hostaddr=fe80::1%", "hostaddr=192.0.2.1%eth0", "sslmode=invalid", "sslnegotiation=invalid", "sslnegotiation=direct sslmode=prefer", "sslrootcert=system sslmode=require", "keepalives=invalid"} {
 		t.Run(input, func(t *testing.T) {
 			_, err := Connect2(connect2Context(t), input, ConnectOptions2{DialFunc: func(context.Context, string, string) (net.Conn, error) {
 				t.Error("dial before validation")

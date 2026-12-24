@@ -29,6 +29,9 @@ func connect2Certificate(t *testing.T, name string) ([]byte, []byte, *x509.Certi
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
 	template := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: name}, DNSNames: []string{name}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth}}
+	if ip := net.ParseIP(name); ip != nil {
+		template.DNSNames, template.IPAddresses = nil, []net.IP{ip}
+	}
 	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
 	require.NoError(t, err)
 	cert, err := x509.ParseCertificate(der)
@@ -194,6 +197,31 @@ func TestConnect2TLSRefreshIdentityAndProvider(t *testing.T) {
 		config, err = s.tlsConfig(ctx, ConnectionInfo{Host: "wrong.example"})
 		require.NoError(t, err)
 		require.Error(t, config.VerifyConnection(tls.ConnectionState{PeerCertificates: []*x509.Certificate{cert}}))
+	}
+}
+
+func TestConnect2VerifyFullIPv6Zone(t *testing.T) {
+	connect2TestEnv(t)
+	_, _, cert := connect2Certificate(t, "fe80::1")
+	pool := x509.NewCertPool()
+	pool.AddCert(cert)
+	opts := ConnectOptions2{TLSProvider: func(context.Context, ConnectionInfo) (TLSMaterial, error) { return TLSMaterial{RootCAs: pool}, nil }}
+	s, err := resolveConnectSettings("user=test sslmode=verify-full", opts)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		info  ConnectionInfo
+		valid bool
+	}{
+		{ConnectionInfo{Address: "[fe80::1%eth0]:5432"}, true},
+		{ConnectionInfo{Host: "fe80::1%eth0", Address: "[fe80::1%eth0]:5432"}, true},
+		{ConnectionInfo{Address: "[fe80::2%eth0]:5432"}, false},
+		{ConnectionInfo{Host: "db.example", Address: "[fe80::1%eth0]:5432"}, false},
+	} {
+		config, err := s.tlsConfig(t.Context(), tc.info)
+		require.NoError(t, err)
+		require.NotContains(t, config.ServerName, "%")
+		err = config.VerifyConnection(tls.ConnectionState{PeerCertificates: []*x509.Certificate{cert}})
+		require.Equal(t, tc.valid, err == nil, "%+v: %v", tc.info, err)
 	}
 }
 

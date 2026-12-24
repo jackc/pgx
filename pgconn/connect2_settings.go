@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 	mathrand "math/rand/v2"
-	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -281,7 +281,7 @@ func resolveConnectSettings(connString string, opts ConnectOptions2) (*connectSe
 		addr := ""
 		if v["hostaddr"] != "" {
 			addr = addresses[i]
-			if addr != "" && net.ParseIP(addr) == nil {
+			if addr != "" && !isIPAddress(addr) {
 				return nil, errors.New("hostaddr must be a numeric IP address")
 			}
 		}
@@ -322,6 +322,12 @@ func resolveConnectSettings(connString string, opts ConnectOptions2) (*connectSe
 		}
 	}
 	return s, nil
+}
+
+// isIPAddress also accepts an IPv6 zone, which link-local addresses need and net.ParseIP rejects.
+func isIPAddress(s string) bool {
+	_, err := netip.ParseAddr(s)
+	return err == nil
 }
 
 func parseTLSVersion(value string, defaultVersion uint16) (uint16, bool) {
