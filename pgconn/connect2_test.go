@@ -399,6 +399,126 @@ func TestConnect2TargetSkipsHostAndRelaxedPass(t *testing.T) {
 	require.Equal(t, []string{"first", "second"}, validated)
 }
 
+func TestConnect2TargetQueryDeadline(t *testing.T) {
+	connect2TestEnv(t)
+	// The first server reports no target statuses and never answers the fallback query.
+	scripts := []pgmock.ConnectionScript{
+		{Address: "192.0.2.1:5432", Run: connect2OK()},
+		{Address: "192.0.2.2:5432", Run: connect2OK(
+			&pgproto3.ParameterStatus{Name: "in_hot_standby", Value: "off"},
+			&pgproto3.ParameterStatus{Name: "default_transaction_read_only", Value: "off"},
+		)},
+	}
+	for _, tc := range []struct {
+		name  string
+		calls int
+	}{{"address", 2}, {"caller", 1}} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := connect2Context(t)
+			fixture := connect2Fixture(t, scripts...)
+			s, err := resolveConnectSettings("host=test user=test sslmode=disable target_session_attrs=read-write", ConnectOptions2{
+				DialFunc:   fixture.Dial,
+				LookupFunc: func(context.Context, string) ([]string, error) { return []string{"192.0.2.1", "192.0.2.2"}, nil },
+			})
+			require.NoError(t, err)
+			if tc.name == "address" {
+				s.timeout = 250 * time.Millisecond
+			} else {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, 250*time.Millisecond)
+				defer cancel()
+			}
+			c, err := s.connect(ctx)
+			if tc.name == "address" {
+				require.NoError(t, err)
+				require.Equal(t, "192.0.2.2:5432", c.ConnectionInfo().Address)
+				require.NoError(t, c.Close(ctx))
+			} else {
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+			}
+			require.Len(t, fixture.Calls, tc.calls)
+		})
+	}
+}
+
+func TestConnect2ValidateConnectDeadline(t *testing.T) {
+	connect2TestEnv(t)
+	waitForDeadline := func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }
+	rejected := errors.New("rejected")
+	for _, tc := range []struct {
+		name     string
+		timeout  time.Duration
+		validate func(context.Context) error
+		calls    int
+		wantErr  error
+	}{
+		{"address deadline", 250 * time.Millisecond, waitForDeadline, 2, nil},
+		{"rejection", 5 * time.Second, func(context.Context) error { return rejected }, 1, rejected},
+		{"abort after deadline", 250 * time.Millisecond, func(ctx context.Context) error {
+			return errors.Join(waitForDeadline(ctx), ErrAbortConnect)
+		}, 1, ErrAbortConnect},
+		{"caller deadline", 0, waitForDeadline, 1, context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := connect2Context(t)
+			if tc.timeout == 0 {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, 250*time.Millisecond)
+				defer cancel()
+			}
+			fixture := connect2Fixture(t, pgmock.ConnectionScript{Run: connect2OK()}, pgmock.ConnectionScript{Run: connect2OK()})
+			s, err := resolveConnectSettings("host=test user=test sslmode=disable", ConnectOptions2{
+				DialFunc:   fixture.Dial,
+				LookupFunc: func(context.Context, string) ([]string, error) { return []string{"192.0.2.1", "192.0.2.2"}, nil },
+				ValidateConnect: func(ctx context.Context, _ *PgConn, info ConnectionInfo) error {
+					if info.Address == "192.0.2.1:5432" {
+						return tc.validate(ctx)
+					}
+					return nil
+				},
+			})
+			require.NoError(t, err)
+			s.timeout = tc.timeout
+			c, err := s.connect(ctx)
+			if tc.wantErr == nil {
+				require.NoError(t, err)
+				require.Equal(t, "192.0.2.2:5432", c.ConnectionInfo().Address)
+				require.NoError(t, c.Close(ctx))
+			} else {
+				require.ErrorIs(t, err, tc.wantErr)
+			}
+			require.Len(t, fixture.Calls, tc.calls)
+		})
+	}
+}
+
+func TestConnect2AfterConnectDeadline(t *testing.T) {
+	connect2TestEnv(t)
+	const timeout = 250 * time.Millisecond
+	connect := func(ctx context.Context, hook AfterConnectFunc) (*PgConn, error) {
+		fixture := connect2Fixture(t, pgmock.ConnectionScript{Run: connect2OK()})
+		s, err := resolveConnectSettings("host=192.0.2.1 user=test sslmode=disable", ConnectOptions2{DialFunc: fixture.Dial, AfterConnect: hook})
+		require.NoError(t, err)
+		s.timeout = timeout
+		return s.connect(ctx)
+	}
+
+	// The address deadline does not apply once the connection is selected.
+	ctx := connect2Context(t)
+	c, err := connect(ctx, func(hookCtx context.Context, _ *PgConn) error {
+		time.Sleep(2 * timeout)
+		return hookCtx.Err()
+	})
+	require.NoError(t, err)
+	require.NoError(t, c.Close(ctx))
+
+	// The caller's context still does.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	_, err = connect(ctx, func(context.Context, *PgConn) error { cancel(); return nil })
+	require.ErrorIs(t, err, context.Canceled)
+}
+
 func TestConnect2RequiredChannelBindingRejectsTrustAndPassword(t *testing.T) {
 	for _, m := range []pgproto3.BackendMessage{&pgproto3.AuthenticationOk{}, &pgproto3.AuthenticationCleartextPassword{}, &pgproto3.AuthenticationMD5Password{}} {
 		t.Run(fmt.Sprintf("%T", m), func(t *testing.T) {

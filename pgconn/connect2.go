@@ -56,7 +56,8 @@ func (e *ConnectionError) Unwrap() error { return e.Err }
 
 // ErrAbortConnect, wrapped or joined with an application error, stops host
 // selection when returned by ValidateConnect. Other validation errors reject
-// the entire logical host and continue selection.
+// the entire logical host and continue selection, unless connect_timeout expired
+// during validation. Then selection continues with the host's next address.
 var ErrAbortConnect = errors.New("connection selection aborted")
 
 // TLSMaterial supplies application-managed trust roots and client certificates.
@@ -300,7 +301,7 @@ func (s *connectScheduler) connectAddress(ctx context.Context, h *logicalHost, i
 	for _, transport := range s.transports(info.Network) {
 		conn, usedPlaintext, err := s.connectTransport(attemptCtx, h, info, transport)
 		if err == nil {
-			return s.finishConnect(attemptCtx, conn, pass)
+			return s.finishConnect(ctx, attemptCtx, conn, pass)
 		}
 		s.failures = append(s.failures, err)
 		if err := ctx.Err(); err != nil {
@@ -394,37 +395,48 @@ func (s *connectScheduler) connectTransport(ctx context.Context, h *logicalHost,
 	return conn, c.usedPlaintext, err
 }
 
-func (s *connectScheduler) finishConnect(ctx context.Context, conn *PgConn, pass int) connectResult {
+func (s *connectScheduler) finishConnect(callerCtx, ctx context.Context, conn *PgConn, pass int) connectResult {
+	// Call before Close, which can itself run into the address deadline.
+	retryAfterRejection := func() retryAction {
+		if ctx.Err() != nil && callerCtx.Err() == nil {
+			// The address deadline expired, so another address may still be accepted.
+			return nextAddress
+		}
+		return nextHost
+	}
 	if err := s.validateTarget(ctx, conn, pass); err != nil {
+		retry := retryAfterRejection()
 		conn.Close(ctx)
 		s.failures = append(s.failures, &ConnectionError{Info: conn.ConnectionInfo(), Phase: "target", Err: err})
-		return connectResult{retry: nextHost}
+		return connectResult{retry: retry}
 	}
 	if validate := s.options.ValidateConnect; validate != nil {
 		if err := validate(ctx, conn, conn.ConnectionInfo()); err != nil {
+			retry := retryAfterRejection()
 			conn.Close(ctx)
 			e := &ConnectionError{Info: conn.ConnectionInfo(), Phase: "validate", Err: err}
 			if errors.Is(err, ErrAbortConnect) {
 				return connectResult{err: e}
 			}
 			s.failures = append(s.failures, e)
-			return connectResult{retry: nextHost}
+			return connectResult{retry: retry}
 		}
 	}
 
 	// AfterConnect runs only for the selected connection and aborts on error.
+	// The address deadline no longer applies once a connection is selected.
 	var err error
 	if s.options.AfterConnect != nil {
-		err = s.options.AfterConnect(ctx, conn)
+		err = s.options.AfterConnect(callerCtx, conn)
 	}
 	if err == nil {
-		err = ctx.Err()
+		err = callerCtx.Err()
 	}
 	if err == nil && (conn.IsClosed() || conn.IsBusy()) {
 		err = errors.New("connection hook left connection closed or busy")
 	}
 	if err != nil {
-		conn.Close(ctx)
+		conn.Close(callerCtx)
 		return connectResult{err: &ConnectionError{Info: conn.ConnectionInfo(), Phase: "after-connect", Err: err}}
 	}
 	conn.runtime.Password = ""

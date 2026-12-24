@@ -223,14 +223,16 @@ the earlier hook that receives a `*pgconn.PgConn`. You can set both.
 Hook order is network/TLS setup, authentication/startup, target selection,
 application validation, low-level `AfterConnect`, pgx cache setup,
 pgx `AfterConnect`, then pool admission. Validation rejects the entire logical
-host; wrapping/joining `pgconn.ErrAbortConnect` stops selection. Initialization
+host, unless the address deadline expired first; wrapping/joining
+`pgconn.ErrAbortConnect` stops selection. Initialization
 errors stop the operation. Rejected/admission-failed connections are closed.
 Callbacks receive contexts and must cooperate with cancellation.
 
 The new pool's outer connection timeout spans creation through the pool's
 `AfterConnect` hook. It defaults to two minutes. Explicit zero disables it.
 Set it with `pgxpool.Options.ConnectTimeout`. The connection string's
-`connect_timeout` controls the separate per-address timeout.
+`connect_timeout` controls the separate per-address timeout, which ends after
+application validation.
 
 Use the existing `GetPoolConnector` or `OpenDBFromPool` with a `New2` pool.
 These adapters acquire/release through the pool; `OpenDBFromPool` sets database/sql's
@@ -241,7 +243,7 @@ idle count to zero and does not take ownership of the pool.
 | Phase/result | New-path action |
 | --- | --- |
 | DNS failure or no addresses | Advance logical host |
-| Dial failure / address deadline | Advance address, resetting the deadline for that position |
+| Dial failure / address deadline, including during target selection or application validation | Advance address, resetting the deadline for that position |
 | SSLRequest `N`, mode `prefer` | Continue plaintext on that same socket |
 | Invalid TLS mode or version range | Reject the input before dialing |
 | TLS provider or file loading error | Close and stop |
