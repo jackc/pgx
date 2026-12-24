@@ -3,9 +3,11 @@ package pgx_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -194,6 +196,35 @@ func TestNew2ConnectionStringSettings(t *testing.T) {
 	require.Zero(t, *fresh.MinIdleConns)
 	require.Zero(t, *fresh.MaxConnLifetimeJitter)
 	require.Zero(t, *fresh.PingTimeout)
+}
+
+func TestNew2DefaultMaxConnsCoversMinimums(t *testing.T) {
+	var opts pgxpool.Options
+	opts.Connection.DialFunc = func(context.Context, string, string) (net.Conn, error) { return nil, errors.New("fixture") }
+	defaultMax := max(4, int32(runtime.NumCPU()))
+	minimum := defaultMax + 1
+
+	for _, key := range []string{"pool_min_conns", "pool_min_idle_conns"} {
+		input := fmt.Sprintf("host=192.0.2.1 user=test sslmode=disable %s=%d", key, minimum)
+		pool, err := pgxpool.New2(t.Context(), input, opts)
+		require.NoError(t, err, key)
+		require.Equal(t, minimum, pool.Config().MaxConns, key)
+		pool.Close()
+
+		// An explicit maximum still has to cover the minimums.
+		explicit := opts
+		explicit.MaxConns = defaultMax
+		_, err = pgxpool.New2(t.Context(), input, explicit)
+		require.ErrorContains(t, err, "invalid pool size", key)
+	}
+
+	// Only the effective minimums raise the default.
+	var zero int32
+	opts.MinConns = &zero
+	pool, err := pgxpool.New2(t.Context(), fmt.Sprintf("host=192.0.2.1 user=test sslmode=disable pool_min_conns=%d", minimum), opts)
+	require.NoError(t, err)
+	defer pool.Close()
+	require.Equal(t, defaultMax, pool.Config().MaxConns)
 }
 
 func TestNew2LayeredSettings(t *testing.T) {

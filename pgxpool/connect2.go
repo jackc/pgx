@@ -17,7 +17,7 @@ import (
 // zeros. MaxConns and HealthCheckPeriod override it when nonzero.
 type Options struct {
 	Connection pgx.ConnectOptions2
-	// MaxConns defaults to the greater of 4 or runtime.NumCPU().
+	// MaxConns defaults to the greatest of 4, runtime.NumCPU(), MinConns, and MinIdleConns.
 	MaxConns     int32
 	MinConns     *int32
 	MinIdleConns *int32
@@ -99,6 +99,8 @@ func New2(ctx context.Context, connString string, opts Options) (*Pool, error) {
 		BeforeClose:    opts.BeforeClose,
 		ShouldPing:     opts.ShouldPing,
 	}
+	_, explicitMaxConns := settings["pool_max_conns"] // parsePoolSettings consumes the settings.
+	explicitMaxConns = explicitMaxConns || opts.MaxConns != 0
 	if key, err := config.parsePoolSettings(settings); err != nil {
 		// The underlying parse error may quote the input value.
 		return nil, &pgconn.ConnectionError{Phase: "input", Err: fmt.Errorf("invalid %s", key)}
@@ -112,6 +114,10 @@ func New2(ctx context.Context, connString string, opts Options) (*Pool, error) {
 	config.MaxConns = cmp.Or(opts.MaxConns, config.MaxConns)
 	config.MinConns = valueOr(opts.MinConns, config.MinConns)
 	config.MinIdleConns = valueOr(opts.MinIdleConns, config.MinIdleConns)
+	if !explicitMaxConns {
+		// The default depends on the CPU count, which must not decide whether the minimums are valid.
+		config.MaxConns = max(config.MaxConns, config.MinConns, config.MinIdleConns)
+	}
 	config.MaxConnLifetime = valueOr(opts.MaxConnLifetime, config.MaxConnLifetime)
 	config.MaxConnLifetimeJitter = valueOr(opts.MaxConnLifetimeJitter, config.MaxConnLifetimeJitter)
 	config.MaxConnIdleTime = valueOr(opts.MaxConnIdleTime, config.MaxConnIdleTime)
