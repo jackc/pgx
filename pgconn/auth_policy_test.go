@@ -313,13 +313,14 @@ func TestConnectChannelBindingSCRAM(t *testing.T) {
 					}
 					return nil
 				})
-				if invalidSignature {
+				switch {
+				case invalidSignature:
 					require.ErrorContains(t, err, "invalid SCRAM ServerSignature")
 					require.False(t, validated)
-				} else if omitAuthOK {
+				case omitAuthOK:
 					require.ErrorContains(t, err, "received ReadyForQuery before AuthenticationOk")
 					require.False(t, validated)
-				} else {
+				default:
 					require.NoError(t, err)
 					require.True(t, validated)
 				}
