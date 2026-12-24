@@ -64,7 +64,46 @@ func connect2OK(extra ...pgproto3.BackendMessage) func(net.Conn) error {
 	msgs := []pgproto3.BackendMessage{&pgproto3.AuthenticationOk{}}
 	msgs = append(msgs, extra...)
 	msgs = append(msgs, &pgproto3.ReadyForQuery{TxStatus: 'I'})
-	return connect2Server(msgs...)
+	return func(c net.Conn) error {
+		b := pgproto3.NewBackend(c, c)
+		if _, err := b.ReceiveStartupMessage(); err != nil {
+			return err
+		}
+		for _, m := range msgs {
+			b.Send(m)
+		}
+		if err := b.Flush(); err != nil {
+			return err
+		}
+		for {
+			if _, err := connect2Receive(b); err != nil {
+				if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.ErrClosedPipe) {
+					return nil
+				}
+				return err
+			}
+		}
+	}
+}
+
+// connect2Receive returns the next message that is not a ping, answering any pings that precede it. SyncConn pings when
+// the background reader is still running. That happens whenever a write takes longer than the slow write timer, which a
+// loaded machine can cause at any time, so a script whose client calls SyncConn must always be prepared for a ping.
+func connect2Receive(b *pgproto3.Backend) (pgproto3.FrontendMessage, error) {
+	for {
+		m, err := b.Receive()
+		if err != nil {
+			return nil, err
+		}
+		if q, ok := m.(*pgproto3.Query); !ok || q.String != "-- ping" {
+			return m, nil
+		}
+		b.Send(&pgproto3.EmptyQueryResponse{})
+		b.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
+		if err := b.Flush(); err != nil {
+			return nil, err
+		}
+	}
 }
 
 func connect2Context(t *testing.T) context.Context {
@@ -827,7 +866,7 @@ func TestConnect2NotificationHandlerAndHijack(t *testing.T) {
 		if err := backend.Flush(); err != nil {
 			return err
 		}
-		if _, err := backend.Receive(); err != nil {
+		if _, err := connect2Receive(backend); err != nil {
 			return err
 		}
 		backend.Send(&pgproto3.NotificationResponse{PID: 42, Channel: "setup", Payload: "after hijack"})
