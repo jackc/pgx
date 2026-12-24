@@ -22,7 +22,7 @@ import (
 func TestConnect2LibpqOracle(t *testing.T) {
 	helper := os.Getenv("PGX_TEST_LIBPQ_CONNECT2")
 	if helper == "" {
-		t.Skip("optional libpq 18.6 oracle is not configured")
+		t.Skip("optional libpq 19.0 oracle is not configured")
 	}
 	for _, tc := range []struct {
 		name, mode, code string

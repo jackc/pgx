@@ -2,8 +2,8 @@
 
 The new constructors retain inputs, resolve them afresh for each physical
 connection, and keep parsed state private. They coexist with the legacy APIs.
-The compatibility target is libpq **18.6**, PostgreSQL commit
-`724edf9bde9d356724ad384a2e196edc3c9f80f7`; this is not a claim of complete libpq
+The compatibility target is libpq **19.0**, PostgreSQL commit
+`5c839a2a08b9b87a349be97371fac6c5a2873b10`; this is not a claim of complete libpq
 feature parity.
 
 ## Entry points
@@ -164,8 +164,8 @@ the default port and an empty database name defaults to the user.
 `Connect2` reads an explicit set of environment variables. For example,
 `PGKRBSRVNAME` sets `krbsrvname`. Neither `keepalives` nor `replication` has a
 libpq environment variable, so `PGKEEPALIVES` and `PGREPLICATION` are ignored.
-Nonempty `PGREQUIREPEER`, `PGSSLCRL`, `PGSSLCRLDIR`, and `PGGSSLIB` request
-unsupported features and cause an input error.
+Nonempty `PGREQUIREPEER`, `PGSSLCRL`, `PGSSLCRLDIR`, `PGGSSLIB`, and
+`PGOAUTHCAFILE` request unsupported features and cause an input error.
 
 A pool checkout or database/sql reuse keeps the existing session.
 Replacement connections resolve environment/service
@@ -324,7 +324,7 @@ skips without its environment variable). Integration tests use the existing
 The C helper is an optional local developer tool for checking assumptions about
 libpq behavior. It is not run automatically in CI. Local `go test ./...` and
 `./test.sh` skip the comparison unless `PGX_TEST_LIBPQ_CONNECT2` points to a compiled
-helper. It requires a C compiler and libpq 18.6 headers and libraries, and rejects
+helper. It requires a C compiler and libpq 19.0 headers and libraries, and rejects
 other linked versions:
 
 ```sh

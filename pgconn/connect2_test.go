@@ -689,6 +689,7 @@ func TestConnect2EnvironmentMappings(t *testing.T) {
 		"PGSSLCRL":      "sslcrl",
 		"PGSSLCRLDIR":   "sslcrldir",
 		"PGGSSLIB":      "gsslib",
+		"PGOAUTHCAFILE": "oauth_ca_file",
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Setenv(name, "requested")
