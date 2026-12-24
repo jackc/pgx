@@ -106,7 +106,7 @@ Direct calls to `pgconn.Connect2` reject both groups.
 | `statement_cache_capacity` | `pgx.ConnectOptions2.StatementCacheCapacity` | 512 |
 | `description_cache_capacity` | `pgx.ConnectOptions2.DescriptionCacheCapacity` | 512 |
 | `default_query_exec_mode` | `pgx.ConnectOptions2.DefaultQueryExecMode` | `cache_statement` |
-| `pool_max_conns` | `pgxpool.Options.MaxConns` | Greater of 4 or `runtime.NumCPU()` |
+| `pool_max_conns` | `pgxpool.Options.MaxConns` | Greatest of 4, `runtime.NumCPU()`, and the two pool minimums |
 | `pool_min_conns` | `pgxpool.Options.MinConns` | 0 |
 | `pool_min_idle_conns` | `pgxpool.Options.MinIdleConns` | 0 |
 | `pool_max_conn_lifetime` | `pgxpool.Options.MaxConnLifetime` | 1h |
