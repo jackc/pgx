@@ -3454,6 +3454,26 @@ func TestExecOnClosedConnErrConnClosed(t *testing.T) {
 	assert.ErrorIs(t, err, pgconn.ErrConnClosed)
 }
 
+// Reading results after the connection was closed should also report ErrConnClosed rather than the error from reading the
+// closed net.Conn.
+func TestMultiResultReaderOnClosedConnErrConnClosed(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+
+	pgConn, err := pgconn.Connect(ctx, os.Getenv("PGX_TEST_DATABASE"))
+	require.NoError(t, err)
+
+	mrr := pgConn.Exec(ctx, "select 1")
+	require.NoError(t, pgConn.Close(ctx))
+
+	require.False(t, mrr.NextResult())
+	err = mrr.Close()
+	require.ErrorIs(t, err, pgconn.ErrConnClosed)
+	assert.False(t, pgconn.SafeToRetry(err), "statement was already written: %v", err)
+}
+
 // When the connection is lost after a statement was written, the server may already have executed it. The resulting
 // error must not be SafeToRetry, or a caller that retries on SafeToRetry could run a statement such as COMMIT twice.
 // See https://github.com/jackc/pgx/issues/2700.
@@ -3461,10 +3481,9 @@ func TestConnLostAfterStatementWrittenIsNotSafeToRetry(t *testing.T) {
 	t.Parallel()
 
 	for _, tt := range []struct {
-		name           string
-		expectedSteps  []pgmock.Step
-		run            func(ctx context.Context, pgConn *pgconn.PgConn) error
-		wantConnClosed bool
+		name          string
+		expectedSteps []pgmock.Step
+		run           func(ctx context.Context, pgConn *pgconn.PgConn) error
 	}{
 		{
 			name: "Exec",
@@ -3475,7 +3494,6 @@ func TestConnLostAfterStatementWrittenIsNotSafeToRetry(t *testing.T) {
 				_, err := pgConn.Exec(ctx, "commit").ReadAll()
 				return err
 			},
-			wantConnClosed: true,
 		},
 		{
 			// Already not retryable; guards the extended protocol path.
@@ -3541,10 +3559,7 @@ func TestConnLostAfterStatementWrittenIsNotSafeToRetry(t *testing.T) {
 
 			err = tt.run(ctx, pgConn)
 			require.Error(t, err)
-			if tt.wantConnClosed {
-				assert.EqualError(t, err, "conn closed")
-				assert.ErrorIs(t, err, pgconn.ErrConnClosed)
-			}
+			assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
 			assert.False(t, pgconn.SafeToRetry(err), "statement was already written: %v", err)
 
 			require.NoError(t, <-serverErrChan)
