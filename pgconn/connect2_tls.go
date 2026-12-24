@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/netip"
 )
 
 func negotiateTLS(ctx context.Context, conn net.Conn, config *tls.Config, negotiation string, allowPlain bool, phase *string) (net.Conn, error) {
@@ -104,6 +105,11 @@ func (s *connectSettings) tlsConfig(ctx context.Context, info ConnectionInfo) (*
 	host := info.Host
 	if host == "" {
 		host = s.hostAddress(info)
+	}
+	// A zone names a local interface and never appears in a certificate.
+	// Go versions before 1.27 do not ignore it during verification.
+	if ip, err := netip.ParseAddr(host); err == nil {
+		host = ip.WithZone("").String()
 	}
 	if s.values["sslsni"] == "1" && net.ParseIP(host) == nil {
 		c.ServerName = host
