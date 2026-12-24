@@ -2,6 +2,7 @@ package pgconn
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -157,6 +158,30 @@ func TestConnectionInfoLookupPort(t *testing.T) {
 	var ce *ConnectionError
 	require.ErrorAs(t, err, &ce)
 	require.Equal(t, info, ce.Info)
+}
+
+func TestConnectDialErrorIgnoresConn(t *testing.T) {
+	connect2TestEnv(t)
+	refused := errors.New("refused")
+	// Forwarding a concrete type, as in "return tls.Dial(...)", yields a non-nil
+	// interface that holds a nil pointer.
+	dial := func(context.Context, string, string) (net.Conn, error) {
+		var c *tls.Conn
+		return c, refused
+	}
+	const connString = "host=192.0.2.1 user=test sslmode=disable"
+	t.Run("ConnectConfig", func(t *testing.T) {
+		config, err := ParseConfig(connString)
+		require.NoError(t, err)
+		config.DialFunc = dial
+		require.NotPanics(t, func() { _, err = ConnectConfig(connect2Context(t), config) })
+		require.ErrorIs(t, err, refused)
+	})
+	t.Run("Connect2", func(t *testing.T) {
+		var err error
+		require.NotPanics(t, func() { _, err = Connect2(connect2Context(t), connString, ConnectOptions2{DialFunc: dial}) })
+		require.ErrorIs(t, err, refused)
+	})
 }
 
 func TestConnect2LazyHostsAndHostaddr(t *testing.T) {

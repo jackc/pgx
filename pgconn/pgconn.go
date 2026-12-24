@@ -383,13 +383,12 @@ func connectAttempt(ctx context.Context, config *connectionRuntime, connectConfi
 	if legacy == nil && ctx.Err() != nil {
 		return nil, newPerDialConnectError("dial error", ctx.Err())
 	}
-	pgConn.conn, err = config.DialFunc(ctx, info.Network, info.Address)
+	netConn, err := config.DialFunc(ctx, info.Network, info.Address)
 	if err != nil {
-		if pgConn.conn != nil {
-			pgConn.conn.Close()
-		}
+		// Do not use or keep netConn. It can hold a nil pointer of a concrete type.
 		return nil, newPerDialConnectError("dial error", err)
 	}
+	pgConn.conn = netConn
 	if pgConn.conn == nil {
 		return nil, newPerDialConnectError("dial error", errors.New("dialer returned nil connection"))
 	}
