@@ -4,6 +4,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io/fs"
 	mathrand "math/rand/v2"
 	"net/netip"
 	"os"
@@ -30,6 +31,7 @@ type connectSettings struct {
 	tlsMinVersion uint16
 	tlsMaxVersion uint16
 	options       ConnectOptions2
+	passfileErr   error          // why an existing password file was ignored
 	random        *mathrand.Rand // optional deterministic source for protocol fixtures
 }
 
@@ -304,25 +306,53 @@ func resolveConnectSettings(connString string, opts ConnectOptions2) (*connectSe
 	}
 	// libpq resolves all password-file entries once per operation, before dialing.
 	if v["password"] == "" && opts.PasswordProvider == nil {
-		if fi, e := os.Stat(v["passfile"]); e == nil && fi.Mode().IsRegular() && (runtime.GOOS == "windows" || fi.Mode().Perm()&0o077 == 0) {
-			if pf, e := pgpassfile.ReadPassfile(v["passfile"]); e == nil {
-				for i := range s.hosts {
-					h := &s.hosts[i]
-					name := h.name
-					if name == "" {
-						name = h.address
-					}
-					// Only the default socket directory matches localhost. Other
-					// socket names can have their own credentials in the same file.
-					if name == defaults["host"] {
-						name = "localhost"
-					}
-					h.password = pf.FindPassword(name, strconv.Itoa(int(h.port)), v["database"], v["user"])
-				}
+		pf, e := readPasswordFile(v["passfile"])
+		if e != nil {
+			// The server may not request a password, so an unusable file is not an
+			// input error. As in libpq, a missing file is not reported at all.
+			if !errors.Is(e, fs.ErrNotExist) {
+				s.passfileErr = fmt.Errorf("password file %q ignored: %w", v["passfile"], e)
 			}
+			return s, nil
+		}
+		for i := range s.hosts {
+			h := &s.hosts[i]
+			name := h.name
+			if name == "" {
+				name = h.address
+			}
+			// Only the default socket directory matches localhost. Other
+			// socket names can have their own credentials in the same file.
+			if name == defaults["host"] {
+				name = "localhost"
+			}
+			h.password = pf.FindPassword(name, strconv.Itoa(int(h.port)), v["database"], v["user"])
 		}
 	}
 	return s, nil
+}
+
+// readPasswordFile applies libpq's file type and permission checks. Errors omit
+// the path, which the caller adds.
+func readPasswordFile(path string) (*pgpassfile.Passfile, error) {
+	fi, err := os.Stat(path)
+	if err == nil {
+		if !fi.Mode().IsRegular() {
+			return nil, errors.New("not a regular file")
+		}
+		if runtime.GOOS != "windows" && fi.Mode().Perm()&0o077 != 0 {
+			return nil, errors.New("group or world access; permissions should be 0600 or less")
+		}
+		var pf *pgpassfile.Passfile
+		if pf, err = pgpassfile.ReadPassfile(path); err == nil {
+			return pf, nil
+		}
+	}
+	var pathErr *fs.PathError
+	if errors.As(err, &pathErr) {
+		err = pathErr.Err
+	}
+	return nil, err
 }
 
 // isIPAddress also accepts an IPv6 zone, which link-local addresses need and net.ParseIP rejects.

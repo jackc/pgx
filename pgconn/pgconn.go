@@ -596,6 +596,7 @@ func connectAttempt(ctx context.Context, config *connectionRuntime, connectConfi
 			if err := requireAuthPolicy.check(authMethodPassword); err != nil {
 				return requireAuthFail(err)
 			}
+			connectConfig.usedPassword = true
 			err = pgConn.txPasswordMessage(pgConn.runtime.Password)
 			if err != nil {
 				pgConn.conn.Close()
@@ -606,6 +607,7 @@ func connectAttempt(ctx context.Context, config *connectionRuntime, connectConfi
 			if err := requireAuthPolicy.check(authMethodMD5); err != nil {
 				return requireAuthFail(err)
 			}
+			connectConfig.usedPassword = true
 			digestedPassword := "md5" + hexMD5(hexMD5(pgConn.runtime.Password+pgConn.runtime.User)+string(msg.Salt[:]))
 			err = pgConn.txPasswordMessage(digestedPassword)
 			if err != nil {
@@ -629,6 +631,7 @@ func connectAttempt(ctx context.Context, config *connectionRuntime, connectConfi
 				if err := requireAuthPolicy.check(authMethodSCRAMSHA256); err != nil {
 					return requireAuthFail(err)
 				}
+				connectConfig.usedPassword = true
 				channelBound, err = pgConn.scramAuth(msg.AuthMechanisms)
 			}
 			if err != nil {

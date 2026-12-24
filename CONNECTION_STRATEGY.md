@@ -177,6 +177,12 @@ position and overrides both the string and password file. For password-file
 matching, the default Unix socket directory uses `localhost`. Other socket
 directories and abstract socket names match their literal host names.
 
+Like libpq, `Connect2` ignores a password file that is not a regular file or, on
+Unix, that group or others can access. libpq prints a warning. `Connect2` instead
+adds the reason to the error if the server then rejects password authentication.
+Legacy pgx does not check permissions, so run `chmod 600` on the file when
+migrating.
+
 Password-file matching and `PasswordProvider` use the logical host's configured
 port. Each address returned by `LookupFunc` may override that port independently.
 For an address attempt, `ConnectionInfo.Host` keeps the logical name while
@@ -271,7 +277,7 @@ including Unix socket fallbacks, and preserves TLS and variable-length keys.
 | Abstract Unix sockets | Supported on platforms where Go's Unix dialer supports `@` addresses |
 | `load_balance_hosts=random` | Both logical hosts and addresses are shuffled |
 | Target-session attributes | Supported; use startup statuses before issuing fallback queries |
-| Password files | Per effective host/port/user/defaulted database; insecure Unix permissions ignored |
+| Password files | Per effective host/port/user/defaulted database; files with insecure Unix permissions are ignored, and authentication errors say so |
 | TLS modes, direct TLS/ALPN, SNI, channel binding | Supported; direct TLS requires a compatible server (PostgreSQL 17+) |
 | TLS protocol limits, PEM files, encrypted legacy PEM key hook | Supported; hook receives the connection context |
 | Application-managed roots/certificates | TLS provider; policy is enforced independently of material |

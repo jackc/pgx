@@ -395,7 +395,25 @@ func (s *connectScheduler) connectTransport(ctx context.Context, h *logicalHost,
 		}
 	}
 	conn, err = connectAttempt(ctx, r, c, false, nil)
+	if err != nil && c.usedPassword {
+		err = s.explainMissingPassword(err)
+	}
 	return conn, c.usedPlaintext, err
+}
+
+// explainMissingPassword adds the reason the password file was ignored to a
+// server error that rejected password authentication. libpq prints a warning
+// whenever it ignores the file, but a library should not write to stderr.
+func (s *connectSettings) explainMissingPassword(err error) error {
+	var ce *ConnectionError
+	if s.passfileErr == nil || !errors.As(err, &ce) || ce.Phase != "startup" {
+		return err
+	}
+	var pe *PgError
+	if errors.As(ce.Err, &pe) {
+		ce.Err = fmt.Errorf("%w (%w)", ce.Err, s.passfileErr)
+	}
+	return err
 }
 
 func (s *connectScheduler) finishConnect(callerCtx, ctx context.Context, conn *PgConn, pass int) connectResult {

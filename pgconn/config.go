@@ -227,6 +227,7 @@ type connectOneConfig struct {
 	tlsConfigFunc  func(context.Context) (*tls.Config, error)
 	allowPlaintext bool
 	usedPlaintext  bool
+	usedPassword   bool        // the server requested password authentication
 	tlsConfig      *tls.Config // nil disables TLS
 }
 

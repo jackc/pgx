@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -660,6 +661,138 @@ func TestConnect2PasswordFileSocketNames(t *testing.T) {
 	s, err = resolveConnectSettings("user=alice hostaddr=192.0.2.1", ConnectOptions2{})
 	require.NoError(t, err)
 	require.Equal(t, "ip", s.hosts[0].password)
+}
+
+func TestConnect2PasswordFilePerHost(t *testing.T) {
+	connect2TestEnv(t)
+	passfile := filepath.Join(t.TempDir(), "pgpass")
+	const entries = "db-primary:5432:app:app:primary-secret\n" +
+		"db-replica:5432:app:app:replica-secret\n"
+	require.NoError(t, os.WriteFile(passfile, []byte(entries), 0o600))
+	t.Setenv("PGPASSFILE", passfile)
+	server := func(password, standby string) func(net.Conn) error {
+		return func(c net.Conn) error {
+			script := pgmock.Script{Steps: []pgmock.Step{
+				pgmock.ExpectAnyMessage(&pgproto3.StartupMessage{}),
+				pgmock.SendMessage(&pgproto3.AuthenticationCleartextPassword{}),
+				pgmock.ExpectMessage(&pgproto3.PasswordMessage{Password: password}),
+				pgmock.SendMessage(&pgproto3.AuthenticationOk{}),
+				pgmock.SendMessage(&pgproto3.ParameterStatus{Name: "in_hot_standby", Value: standby}),
+				pgmock.SendMessage(&pgproto3.ReadyForQuery{TxStatus: 'I'}),
+				pgmock.WaitForClose(),
+			}}
+			return script.Run(pgproto3.NewBackend(c, c))
+		}
+	}
+	s := connect2Fixture(t,
+		pgmock.ConnectionScript{Address: "192.0.2.1:5432", Run: server("primary-secret", "off")},
+		pgmock.ConnectionScript{Address: "192.0.2.2:5432", Run: server("replica-secret", "on")},
+	)
+	addresses := map[string]string{"db-primary": "192.0.2.1", "db-replica": "192.0.2.2"}
+	c, err := Connect2(connect2Context(t), "host=db-primary,db-replica user=app sslmode=disable target_session_attrs=standby", ConnectOptions2{
+		DialFunc:   s.Dial,
+		LookupFunc: func(_ context.Context, host string) ([]string, error) { return []string{addresses[host]}, nil },
+	})
+	require.NoError(t, err)
+	require.Equal(t, "db-replica", c.ConnectionInfo().Host)
+	c.Close(context.Background())
+}
+
+func TestConnect2IgnoredPasswordFile(t *testing.T) {
+	connect2TestEnv(t)
+	dir := t.TempDir()
+	secure := filepath.Join(dir, "secure")
+	require.NoError(t, os.WriteFile(secure, []byte("other:5432:test:test:file-secret\n"), 0o600))
+	missing := filepath.Join(dir, "missing")
+
+	rejection := &pgproto3.ErrorResponse{Severity: "FATAL", Code: "28P01", Message: "fixture"}
+	rejectPassword := func(request pgproto3.BackendMessage, authType uint32, reply ...pgproto3.BackendMessage) func(net.Conn) error {
+		return func(c net.Conn) error {
+			b := pgproto3.NewBackend(c, c)
+			if _, err := b.ReceiveStartupMessage(); err != nil {
+				return err
+			}
+			b.Send(request)
+			if err := b.Flush(); err != nil {
+				return err
+			}
+			if err := b.SetAuthType(authType); err != nil {
+				return err
+			}
+			if _, err := b.Receive(); err != nil {
+				return err
+			}
+			for _, m := range reply {
+				b.Send(m)
+			}
+			return b.Flush()
+		}
+	}
+	cleartext := rejectPassword(&pgproto3.AuthenticationCleartextPassword{}, pgproto3.AuthTypeCleartextPassword, rejection)
+
+	for _, tc := range []struct {
+		name, passfile, extra string
+		run                   func(net.Conn) error
+		provider              func(context.Context, ConnectionInfo) (string, error)
+		wantReason            string
+	}{
+		{name: "cleartext", passfile: dir, run: cleartext, wantReason: "not a regular file"},
+		{
+			name: "md5", passfile: dir, wantReason: "not a regular file",
+			run: rejectPassword(&pgproto3.AuthenticationMD5Password{}, pgproto3.AuthTypeMD5Password, rejection),
+		},
+		{
+			name: "scram", passfile: dir, wantReason: "not a regular file",
+			run: rejectPassword(&pgproto3.AuthenticationSASL{AuthMechanisms: []string{"SCRAM-SHA-256"}}, pgproto3.AuthTypeSASL, rejection),
+		},
+		{name: "missing file", passfile: missing, run: cleartext},
+		{name: "no matching entry", passfile: secure, run: cleartext},
+		{name: "explicit password", passfile: dir, extra: " password=wrong", run: cleartext},
+		{
+			name: "password provider", passfile: dir, run: cleartext,
+			provider: func(context.Context, ConnectionInfo) (string, error) { return "wrong", nil },
+		},
+		{name: "password not requested", passfile: dir, run: connect2Server(rejection)},
+		{
+			name: "rejected after authentication", passfile: dir,
+			run: rejectPassword(&pgproto3.AuthenticationCleartextPassword{}, pgproto3.AuthTypeCleartextPassword, &pgproto3.AuthenticationOk{}, rejection),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := connect2Fixture(t, pgmock.ConnectionScript{Run: tc.run})
+			_, err := Connect2(connect2Context(t), "host=192.0.2.1 user=test sslmode=disable passfile='"+filepath.ToSlash(tc.passfile)+"'"+tc.extra, ConnectOptions2{
+				DialFunc: s.Dial, PasswordProvider: tc.provider,
+			})
+			var pe *PgError
+			require.ErrorAs(t, err, &pe)
+			require.Equal(t, "28P01", pe.Code)
+			if tc.wantReason == "" {
+				require.NotContains(t, err.Error(), "password file")
+			} else {
+				require.ErrorContains(t, err, fmt.Sprintf("password file %q ignored: %s", filepath.ToSlash(tc.passfile), tc.wantReason))
+			}
+		})
+	}
+
+	t.Run("password not needed", func(t *testing.T) {
+		s := connect2Fixture(t, pgmock.ConnectionScript{Run: connect2OK()})
+		c, err := Connect2(connect2Context(t), "host=192.0.2.1 user=test sslmode=disable passfile='"+filepath.ToSlash(dir)+"'", ConnectOptions2{DialFunc: s.Dial})
+		require.NoError(t, err)
+		c.Close(context.Background())
+	})
+
+	t.Run("insecure permissions", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Windows does not check password file permissions")
+		}
+		insecure := filepath.Join(dir, "insecure")
+		require.NoError(t, os.WriteFile(insecure, []byte("*:*:*:*:file-secret\n"), 0o600))
+		require.NoError(t, os.Chmod(insecure, 0o644))
+		s := connect2Fixture(t, pgmock.ConnectionScript{Run: cleartext})
+		_, err := Connect2(connect2Context(t), "host=192.0.2.1 user=test sslmode=disable passfile="+insecure, ConnectOptions2{DialFunc: s.Dial})
+		require.ErrorContains(t, err, fmt.Sprintf("password file %q ignored: group or world access; permissions should be 0600 or less", insecure))
+		require.NotContains(t, err.Error(), "file-secret")
+	})
 }
 
 func TestConnect2EmptySettings(t *testing.T) {
