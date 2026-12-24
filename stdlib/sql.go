@@ -205,6 +205,9 @@ func RandomizeHostOrderFunc(ctx context.Context, connConfig *pgx.ConnConfig) err
 	return nil
 }
 
+// GetConnector returns a driver.Connector that connects using config.
+//
+// [GetConnector2] is recommended instead.
 func GetConnector(config pgx.ConnConfig, opts ...OptionOpenDB) driver.Connector {
 	c := connector{
 		ConnConfig:    config,
@@ -247,6 +250,9 @@ func GetPoolConnector(pool *pgxpool.Pool, opts ...OptionOpenDB) driver.Connector
 	return c
 }
 
+// OpenDB returns a *sql.DB that connects using config. It does not connect until it is first used.
+//
+// [OpenDB2] is recommended instead.
 func OpenDB(config pgx.ConnConfig, opts ...OptionOpenDB) *sql.DB {
 	c := GetConnector(config, opts...)
 	return sql.OpenDB(c)

@@ -369,6 +369,8 @@ func NetworkAddress(host string, port uint16) (network, address string) {
 //   - servicefile.
 //     libpq only reads servicefile from the PGSERVICEFILE environment variable. ParseConfig accepts servicefile as a
 //     part of the connection string.
+//
+// [Connect2] is recommended instead of parsing a config and connecting with it.
 func ParseConfig(connString string) (*Config, error) {
 	var parseConfigOptions ParseConfigOptions
 	return ParseConfigWithOptions(connString, parseConfigOptions)
@@ -377,6 +379,8 @@ func ParseConfig(connString string) (*Config, error) {
 // ParseConfigWithOptions builds a *Config from connString and options with similar behavior to the PostgreSQL standard
 // C library libpq. options contains settings that cannot be specified in a connString such as providing a function to
 // get the SSL password.
+//
+// [Connect2] is recommended instead of parsing a config and connecting with it.
 func ParseConfigWithOptions(connString string, options ParseConfigOptions) (*Config, error) {
 	defaultSettings := defaultSettings()
 	envSettings := parseEnvSettings()

@@ -136,6 +136,9 @@ func tlsConnectionState(conn *tls.Conn) *tls.ConnectionState {
 // service, credential, and TLS inputs. It uses logical-host / address / transport
 // scheduling. No parsed configuration is retained for reuse. Legacy Connect and
 // ConnectConfig retain their existing scheduler and mutable Config contract.
+//
+// No changes are planned, but this API is not yet covered by semantic version
+// guarantees, to allow for improvements that require breaking changes.
 func Connect2(ctx context.Context, connString string, opts ConnectOptions2) (conn *PgConn, err error) {
 	opts = opts.Copy()
 	if t := opts.ConnectionTracer; t != nil {

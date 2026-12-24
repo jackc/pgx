@@ -151,6 +151,8 @@ var (
 
 // Connect establishes a connection with a PostgreSQL server with a connection string. See
 // [pgconn.Connect] for details.
+//
+// [Connect2] is recommended instead.
 func Connect(ctx context.Context, connString string) (*Conn, error) {
 	connConfig, err := ParseConfig(connString)
 	if err != nil {
@@ -161,6 +163,8 @@ func Connect(ctx context.Context, connString string) (*Conn, error) {
 
 // ConnectWithOptions behaves exactly like Connect with the addition of options. At the present options is only used to
 // provide a [pgconn.GetSSLPasswordFunc] function.
+//
+// [Connect2] is recommended instead.
 func ConnectWithOptions(ctx context.Context, connString string, options ParseConfigOptions) (*Conn, error) {
 	connConfig, err := ParseConfigWithOptions(connString, options)
 	if err != nil {
@@ -171,6 +175,8 @@ func ConnectWithOptions(ctx context.Context, connString string, options ParseCon
 
 // ConnectConfig establishes a connection with a PostgreSQL server with a configuration struct.
 // connConfig must have been created by [ParseConfig].
+//
+// [Connect2] is recommended instead.
 func ConnectConfig(ctx context.Context, connConfig *ConnConfig) (*Conn, error) {
 	// In general this improves safety. In particular avoid the config.Config.OnNotification mutation from affecting other
 	// connections with the same config. See https://github.com/jackc/pgx/issues/618.
@@ -181,6 +187,8 @@ func ConnectConfig(ctx context.Context, connConfig *ConnConfig) (*Conn, error) {
 
 // ParseConfigWithOptions behaves exactly as [ParseConfig] does with the addition of options. At the present options is
 // only used to provide a [pgconn.GetSSLPasswordFunc] function.
+//
+// [Connect2] is recommended instead of parsing a config and connecting with it.
 func ParseConfigWithOptions(connString string, options ParseConfigOptions) (*ConnConfig, error) {
 	config, err := pgconn.ParseConfigWithOptions(connString, options.ParseConfigOptions)
 	if err != nil {
@@ -245,6 +253,8 @@ func ParseConfigWithOptions(connString string, options ParseConfigOptions) (*Con
 //   - description_cache_capacity.
 //     The maximum size of the description cache used when executing a query with "cache_describe" query exec mode.
 //     Default: 512.
+//
+// [Connect2] is recommended instead of parsing a config and connecting with it.
 func ParseConfig(connString string) (*ConnConfig, error) {
 	return ParseConfigWithOptions(connString, ParseConfigOptions{})
 }

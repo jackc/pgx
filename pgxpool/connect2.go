@@ -76,6 +76,9 @@ func valueOr[T any](p *T, fallback T) T {
 // Ordinary checkout reuses live sessions. Config returns captured inputs
 // and effective pool settings; use its ConnString and New2Options with New2 to
 // create another pool. The snapshot cannot be passed to NewWithConfig.
+//
+// No changes are planned, but this API is not yet covered by semantic version
+// guarantees, to allow for improvements that require breaking changes.
 func New2(ctx context.Context, connString string, opts Options) (*Pool, error) {
 	opts = opts.Copy()
 	connection := opts.Connection.Copy()
