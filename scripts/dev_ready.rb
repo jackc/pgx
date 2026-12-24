@@ -7,7 +7,7 @@
 #   dev_ready.rb --wait     block until it is (for a detached stack: CI, agents)
 #
 # A PRECONDITION only: it never starts the supervisor or any service. `mise run dev` owns the
-# supervisor and PostgreSQL 18; scripts/runtests.rb may start a selected non-default target once
+# supervisor and PostgreSQL 19; scripts/runtests.rb may start a selected non-default target once
 # that supervisor exists. A bare `go test` therefore never leaves background processes behind.
 
 require "rbconfig"
@@ -27,7 +27,7 @@ MSG
 
 BOOTSTRAP_FAILED = <<~MSG
   The servers are up, but their pgx_test databases are not. Look at what the bootstrap said:
-      process-compose process logs pg18-setup      (or crdb, pg14-setup, ...)
+      process-compose process logs pg19-setup      (or crdb, pg15-setup, ...)
 MSG
 
 # See await_bootstrap below. Creating five databases takes about a second; this only has to be

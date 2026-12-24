@@ -18,8 +18,8 @@
 # unhelpful error.
 #
 # EVERY candidate is version-checked. pgx runs five majors side by side, so a directory holding
-# the right tool names is not enough: a bare PATH `initdb` from postgresql@18 would happily create
-# a PG14 cluster that the PG14 server then refuses to start. PATH is searched LAST for the same
+# the right tool names is not enough: a bare PATH `initdb` from postgresql@19 would happily create
+# a PG15 cluster that the PG15 server then refuses to start. PATH is searched LAST for the same
 # reason — the explicitly versioned locations are the trustworthy ones.
 
 require "rbconfig"
@@ -55,7 +55,7 @@ module PgBin
 
   def complete?(d) = TOOLS.all? { |t| File.executable?(File.join(d, t)) }
 
-  # `initdb (PostgreSQL) 18.2` / `initdb (PostgreSQL) 14.20`. Anything unparseable is treated as a
+  # `initdb (PostgreSQL) 19.0` / `initdb (PostgreSQL) 15.14`. Anything unparseable is treated as a
   # mismatch: an unidentifiable toolchain is not one to build a cluster with.
   def major?(directory, major)
     out = `#{File.join(directory, 'initdb').shellescape} --version 2>/dev/null`
