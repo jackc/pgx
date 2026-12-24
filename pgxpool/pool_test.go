@@ -1764,6 +1764,67 @@ func TestPoolAcquirePreservesFinalPingError(t *testing.T) {
 	require.Equal(t, "failure on ping 2", pgErr.Message)
 }
 
+// https://github.com/jackc/pgx/issues/2451
+func TestPoolShouldPingIdleDurationExcludesConnectTime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		config, err := pgxpool.ParseConfig("host=127.0.0.1 sslmode=disable")
+		require.NoError(t, err)
+		config.MaxConns = 1
+		config.HealthCheckPeriod = time.Hour
+		config.ConnConfig.DialFunc = func(context.Context, string, string) (net.Conn, error) {
+			time.Sleep(5 * time.Second)
+			client, server := net.Pipe()
+			go func() {
+				defer server.Close()
+				backend := pgproto3.NewBackend(server, server)
+				script := pgmock.Script{Steps: append(pgmock.AcceptUnauthenticatedConnRequestSteps(), pgmock.WaitForClose())}
+				_ = script.Run(backend)
+			}()
+			return client, nil
+		}
+		config.AfterConnect = func(context.Context, *pgx.Conn) error {
+			time.Sleep(5 * time.Second)
+			return nil
+		}
+		var idleDurations []time.Duration
+		config.ShouldPing = func(_ context.Context, params pgxpool.ShouldPingParams) bool {
+			idleDurations = append(idleDurations, params.IdleDuration)
+			return false
+		}
+
+		pool, err := pgxpool.NewWithConfig(context.Background(), config)
+		require.NoError(t, err)
+		defer pool.Close()
+
+		// A new connection has not been idle, however long it took to establish.
+		c, err := pool.Acquire(context.Background())
+		require.NoError(t, err)
+		time.Sleep(3 * time.Second)
+		c.Release()
+
+		// A released connection has been idle since its release.
+		time.Sleep(2 * time.Second)
+		c, err = pool.Acquire(context.Background())
+		require.NoError(t, err)
+		require.NoError(t, c.Conn().Close(context.Background()))
+		c.Release()
+		synctest.Wait()
+		require.Zero(t, pool.Stat().TotalConns())
+
+		// A connection abandoned by its acquirer while connecting has been idle since it was established.
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_, err = pool.Acquire(ctx)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		time.Sleep(13 * time.Second) // 9 seconds until it is established, then 4 seconds idle.
+		c, err = pool.Acquire(context.Background())
+		require.NoError(t, err)
+		c.Release()
+
+		require.Equal(t, []time.Duration{0, 2 * time.Second, 4 * time.Second}, idleDurations)
+	})
+}
+
 func TestPoolCollectRowsStructAndRowPlan(t *testing.T) {
 	t.Parallel()
 

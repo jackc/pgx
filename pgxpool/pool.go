@@ -32,6 +32,7 @@ type connResource struct {
 	poolRows   []poolRow
 	poolRowss  []poolRows
 	maxAgeTime time.Time
+	readyTime  time.Time // when the connection, including AfterConnect, was established
 }
 
 func (cr *connResource) getConn(p *Pool, res *puddle.Resource[*connResource]) *Conn {
@@ -113,7 +114,10 @@ type Pool struct {
 
 // ShouldPingParams are the parameters passed to ShouldPing.
 type ShouldPingParams struct {
-	Conn         *pgx.Conn
+	Conn *pgx.Conn
+
+	// IdleDuration is how long it has been since the connection was last released, or since it was established if it has
+	// never been released. It does not include the time taken to establish the connection.
 	IdleDuration time.Duration
 }
 
@@ -348,7 +352,8 @@ func newPool(ctx context.Context, config *Config, factory func(context.Context) 
 				}
 
 				jitterSecs := rand.Float64() * config.MaxConnLifetimeJitter.Seconds()
-				maxAgeTime := time.Now().Add(config.MaxConnLifetime).Add(time.Duration(jitterSecs) * time.Second)
+				readyTime := time.Now()
+				maxAgeTime := readyTime.Add(config.MaxConnLifetime).Add(time.Duration(jitterSecs) * time.Second)
 
 				cr := &connResource{
 					conn:       conn,
@@ -356,6 +361,7 @@ func newPool(ctx context.Context, config *Config, factory func(context.Context) 
 					poolRows:   make([]poolRow, 64),
 					poolRowss:  make([]poolRows, 64),
 					maxAgeTime: maxAgeTime,
+					readyTime:  readyTime,
 				}
 
 				return cr, nil
@@ -661,7 +667,11 @@ func (p *Pool) Acquire(ctx context.Context) (c *Conn, err error) {
 			continue
 		}
 
-		shouldPingParams := ShouldPingParams{Conn: cr.conn, IdleDuration: res.IdleDuration()}
+		// Until a resource is first released, puddle measures its idle duration from before the connection attempt started.
+		// Do not count the time spent connecting as idle time. Otherwise, a new connection that was slow to establish would
+		// be pinged immediately.
+		idleDuration := min(res.IdleDuration(), time.Since(cr.readyTime))
+		shouldPingParams := ShouldPingParams{Conn: cr.conn, IdleDuration: idleDuration}
 		if p.shouldPing(ctx, shouldPingParams) {
 			pingErrChan := make(chan error, 1)
 			pingCtx, cancelPing := context.WithCancel(context.WithoutCancel(ctx))

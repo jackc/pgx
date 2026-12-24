@@ -16,6 +16,8 @@
 * pgtype: fix scanning text format `numeric`, `float4` and `float8` whole numbers such as `5.00` and `1e+15` into Go
   integers. This affected `QueryExecModeExec` and `QueryExecModeSimpleProtocol`. The text and binary formats now accept
   the same values.
+* pgxpool: `ShouldPingParams.IdleDuration` no longer includes the time taken to establish the connection. By default, new
+  connections that took more than 1 second to establish were pinged immediately.
 
 # 5.13.0 (November 11, 2026)
 
