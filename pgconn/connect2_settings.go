@@ -35,7 +35,7 @@ type connectSettings struct {
 
 var (
 	connect2Keys            = strings.Fields(`host hostaddr port database user password passfile connect_timeout keepalives sslmode sslnegotiation sslcert sslcertmode sslcompression sslkey sslrootcert sslpassword sslsni ssl_min_protocol_version ssl_max_protocol_version target_session_attrs load_balance_hosts channel_binding require_auth min_protocol_version max_protocol_version service servicefile options application_name fallback_application_name client_encoding timezone krbsrvname krbspn gssencmode gssdelegation`)
-	unsupportedConnect2Keys = strings.Fields(`keepalives_idle keepalives_interval keepalives_count tcp_user_timeout requirepeer sslcrl sslcrldir sslkeylogfile gsslib replication requirepass scram_client_key scram_server_key oauth_issuer oauth_client_id oauth_client_secret oauth_scope`)
+	unsupportedConnect2Keys = strings.Fields(`keepalives_idle keepalives_interval keepalives_count tcp_user_timeout requirepeer sslcrl sslcrldir sslkeylogfile gsslib replication requirepass scram_client_key scram_server_key oauth_issuer oauth_client_id oauth_client_secret oauth_scope oauth_ca_file`)
 )
 
 func validateConnect2Keys(values map[string]string) error {
@@ -80,6 +80,7 @@ func parseConnect2EnvSettings() map[string]string {
 		"PGSSLCRL":      "sslcrl",
 		"PGSSLCRLDIR":   "sslcrldir",
 		"PGGSSLIB":      "gsslib",
+		"PGOAUTHCAFILE": "oauth_ca_file",
 	} {
 		if value := os.Getenv(name); value != "" {
 			env[key] = value
