@@ -684,7 +684,9 @@ func TestConnCopyFromFailServerSideMidwayAbortsWithoutWaiting(t *testing.T) {
 
 	endTime := time.Now()
 	copyTime := endTime.Sub(startTime)
-	if copyTime > time.Second {
+	// failSource takes 10 seconds to produce every row, so anything well short of that shows that the copy was aborted. Do
+	// not demand much more than that because slow CI runners can take over a second to notice the error.
+	if copyTime > 5*time.Second {
 		t.Errorf("Failing CopyFrom shouldn't have taken so long: %v", copyTime)
 	}
 
