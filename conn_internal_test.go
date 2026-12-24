@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -52,4 +53,37 @@ func TestStmtCacheSizeLimit(t *testing.T) {
 	// preparedStatements contains cacheLimit+1 because deallocation happens before the query
 	assert.Len(t, conn.preparedStatements, cacheLimit+1)
 	assert.Equal(t, cacheLimit, conn.statementCache.Len())
+}
+
+// Ensures that a batch does not keep its encoded parameters in memory until the next query on the connection.
+// This test examines the internals of *Conn so must be in the same package.
+func TestSendBatchReleasesParams(t *testing.T) {
+	const paramSize = 1 << 20
+
+	for _, mode := range []QueryExecMode{
+		QueryExecModeCacheStatement,
+		QueryExecModeCacheDescribe,
+		QueryExecModeDescribeExec,
+		QueryExecModeExec,
+	} {
+		t.Run(mode.String(), func(t *testing.T) {
+			ctx := context.Background()
+
+			connConfig := mustParseConfig(t, os.Getenv("PGX_TEST_DATABASE"))
+			connConfig.DefaultQueryExecMode = mode
+			conn := mustConnect(t, connConfig)
+			defer conn.Close(ctx)
+
+			batch := &Batch{}
+			batch.Queue("select length($1::text)", strings.Repeat("x", paramSize))
+			br := conn.SendBatch(ctx, batch)
+
+			requireParamsReleased(t, &conn.eqb, paramSize)
+
+			var n int
+			require.NoError(t, br.QueryRow().Scan(&n))
+			require.Equal(t, paramSize, n)
+			require.NoError(t, br.Close())
+		})
+	}
 }

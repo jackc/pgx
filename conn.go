@@ -1311,6 +1311,8 @@ func (c *Conn) sendBatchExtendedWithDescription(ctx context.Context, b *Batch, d
 		}
 	}
 
+	c.eqb.reset() // Allow c.eqb internal memory to be GC'ed as soon as possible.
+
 	err := pipeline.Sync()
 	if err != nil {
 		return &pipelineBatchResults{ctx: ctx, conn: c, err: err, closed: true}

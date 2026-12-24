@@ -25,6 +25,7 @@ func (eqb *ExtendedQueryBuilder) Build(m *pgtype.Map, sd *pgconn.StatementDescri
 		for i := range args {
 			err := eqb.appendParam(m, 0, pgtype.TextFormatCode, args[i])
 			if err != nil {
+				eqb.reset() // Allow eqb internal memory to be GC'ed as soon as possible.
 				err = fmt.Errorf("failed to encode args[%d]: %w", i, err)
 				return err
 			}
@@ -39,6 +40,7 @@ func (eqb *ExtendedQueryBuilder) Build(m *pgtype.Map, sd *pgconn.StatementDescri
 	for i := range args {
 		err := eqb.appendParam(m, sd.ParamOIDs[i], -1, args[i])
 		if err != nil {
+			eqb.reset() // Allow eqb internal memory to be GC'ed as soon as possible.
 			err = fmt.Errorf("failed to encode args[%d]: %w", i, err)
 			return err
 		}
@@ -94,9 +96,8 @@ func (eqb *ExtendedQueryBuilder) appendResultFormat(format int16) {
 
 // reset readies eqb to build another query.
 func (eqb *ExtendedQueryBuilder) reset() {
-	// Clear the previous query's parameters. Stale entries would otherwise keep a
-	// caller-provided byte slice pinned, and keep an old paramValueBytes backing array
-	// alive after the buffer has been reallocated.
+	// Clear the previous query's parameters. Stale entries would otherwise keep an old
+	// paramValueBytes backing array alive after the buffer has been reallocated.
 	clear(eqb.ParamValues)
 
 	eqb.ParamValues = eqb.ParamValues[0:0]
