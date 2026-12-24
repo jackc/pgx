@@ -236,6 +236,8 @@ func (c *Config) ConnString() string {
 
 // New creates a new Pool. See [ParseConfig] for information on connString format and
 // [NewWithConfig] for how connections are established in the background.
+//
+// [New2] is recommended instead.
 func New(ctx context.Context, connString string) (*Pool, error) {
 	config, err := ParseConfig(connString)
 	if err != nil {
@@ -250,6 +252,8 @@ func New(ctx context.Context, connString string) (*Pool, error) {
 // The startup attempt uses ctx's values but ignores its cancellation and deadline.
 // Connection errors are not returned by NewWithConfig. Acquire a connection to check if a
 // connection can be established.
+//
+// [New2] is recommended instead.
 func NewWithConfig(ctx context.Context, config *Config) (*Pool, error) {
 	// Default values are set in ParseConfig. Enforce initial creation by ParseConfig rather than setting defaults from
 	// zero values.
@@ -403,6 +407,8 @@ func newPool(ctx context.Context, config *Config, factory func(context.Context) 
 //
 //	# Example URL
 //	postgres://jack:secret@pg.example.com:5432/mydb?sslmode=verify-full&pool_max_conns=10&pool_max_conn_lifetime=1h30m
+//
+// [New2] is recommended instead of parsing a config and creating a pool with it.
 func ParseConfig(connString string) (*Config, error) {
 	connConfig, err := pgx.ParseConfig(connString)
 	if err != nil {

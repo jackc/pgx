@@ -19,6 +19,9 @@ type Options2 struct {
 
 // GetConnector2 captures the original string and Go inputs. Each Connect call
 // invokes pgx.Connect2, including after database/sql retires a connection.
+//
+// No changes are planned, but this API is not yet covered by semantic version
+// guarantees, to allow for improvements that require breaking changes.
 func GetConnector2(connString string, opts Options2) driver.Connector {
 	connection := opts.Connection.Copy()
 	reset := opts.ResetSession
@@ -32,6 +35,9 @@ func GetConnector2(connString string, opts Options2) driver.Connector {
 
 // OpenDB2 opens database/sql with the fresh-input connection strategy. Like
 // sql.OpenDB it is lazy; call PingContext to establish and validate a connection.
+//
+// No changes are planned, but this API is not yet covered by semantic version
+// guarantees, to allow for improvements that require breaking changes.
 func OpenDB2(connString string, opts Options2) *sql.DB {
 	return sql.OpenDB(GetConnector2(connString, opts))
 }

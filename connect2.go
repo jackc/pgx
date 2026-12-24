@@ -54,6 +54,9 @@ func (o ConnectOptions2) Copy() ConnectOptions2 {
 // connection. See pgconn.Connect2. Use PgConn().ConnectionInfo() for destination
 // diagnostics. Config returns captured inputs for reconnecting through Connect2;
 // it is an inspection snapshot and cannot be used with legacy constructors.
+//
+// No changes are planned, but this API is not yet covered by semantic version
+// guarantees, to allow for improvements that require breaking changes.
 func Connect2(ctx context.Context, connString string, opts ConnectOptions2) (c *Conn, err error) {
 	opts = opts.Copy()
 	// Leave both parse-origin flags unset so neither this snapshot nor its
