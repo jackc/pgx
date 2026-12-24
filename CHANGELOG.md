@@ -11,6 +11,8 @@
   parameter validation, and TLS/authentication policy enforcement. See [migration and capabilities](CONNECTION_STRATEGY.md).
 * Fix cleanup when a legacy `AfterNetConnect` wrapper returns an error or nil connection, and when stdlib's legacy
   `AfterConnect` rejects a newly established connection. These fixes do not change legacy retry ordering.
+* `pgconn.ConnectConfig` now captures `OnNotice`, `OnNotification` and `OnPgError` while connecting. Changing them on the
+  `Config` afterwards no longer affects existing connections.
 
 # 5.13.0 (November 11, 2026)
 
