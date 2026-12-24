@@ -414,23 +414,42 @@ func (c *ArrayCodec) DecodeValue(m *Map, oid uint32, format int16, src []byte) (
 	return slice, err
 }
 
+// isRagged returns true if slice is a multi-dimensional slice that is not rectangular.
 func isRagged(slice reflect.Value) bool {
-	if slice.Type().Elem().Kind() != reflect.Slice {
+	if slice.Type().Elem().Kind() != reflect.Slice || slice.Len() == 0 {
 		return false
 	}
 
-	sliceLen := slice.Len()
-	innerLen := 0
-	for i := range sliceLen {
-		if i == 0 {
-			innerLen = slice.Index(i).Len()
-		} else if slice.Index(i).Len() != innerLen {
-			return true
-		}
-		if isRagged(slice.Index(i)) {
+	first := slice.Index(0)
+	if isRagged(first) {
+		return true
+	}
+
+	for i := 1; i < slice.Len(); i++ {
+		if !sameShape(first, slice.Index(i)) {
 			return true
 		}
 	}
 
 	return false
+}
+
+// sameShape returns true if a and b, which must be slices of the same type, have the same length at every level of
+// nesting.
+func sameShape(a, b reflect.Value) bool {
+	if a.Len() != b.Len() {
+		return false
+	}
+
+	if a.Type().Elem().Kind() != reflect.Slice {
+		return true
+	}
+
+	for i := range a.Len() {
+		if !sameShape(a.Index(i), b.Index(i)) {
+			return false
+		}
+	}
+
+	return true
 }

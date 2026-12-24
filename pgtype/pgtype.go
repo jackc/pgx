@@ -1042,9 +1042,8 @@ func TryWrapPtrMultiDimSliceScanPlan(target any) (plan WrappedScanPlanNextSetter
 	if targetElemValue.Kind() == reflect.Slice {
 		elemElemKind := targetElemValue.Type().Elem().Kind()
 		if elemElemKind == reflect.Slice {
-			if !isRagged(targetElemValue) {
-				return &wrapPtrMultiDimSliceScanPlan{}, &anyMultiDimSliceArray{slice: targetValue.Elem()}, true
-			}
+			// The existing contents of the target do not matter because SetDimensions replaces them.
+			return &wrapPtrMultiDimSliceScanPlan{}, &anyMultiDimSliceArray{slice: targetElemValue}, true
 		}
 	}
 
@@ -1977,8 +1976,16 @@ type wrapMultiDimSliceEncodePlan struct {
 func (plan *wrapMultiDimSliceEncodePlan) SetNext(next EncodePlan) { plan.next = next }
 
 func (plan *wrapMultiDimSliceEncodePlan) Encode(value any, buf []byte) (newBuf []byte, err error) {
+	sliceValue := reflect.ValueOf(value)
+
+	// Plans are memoized by type, but whether a slice is ragged depends on its value. So it must be checked for every
+	// value, not only when planning. Otherwise, elements could be silently dropped or Index could panic.
+	if isRagged(sliceValue) {
+		return nil, fmt.Errorf("cannot encode ragged multi-dimensional slice %T", value)
+	}
+
 	w := anyMultiDimSliceArray{
-		slice: reflect.ValueOf(value),
+		slice: sliceValue,
 	}
 
 	return plan.next.Encode(&w, buf)

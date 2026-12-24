@@ -629,6 +629,80 @@ func TestArrayCodecEncodeMultipleDimensionsRagged(t *testing.T) {
 	})
 }
 
+// Sub-slices can each be rectangular without matching each other.
+func TestArrayCodecEncodeThreeDimensionsRagged(t *testing.T) {
+	for _, format := range []int16{pgtype.BinaryFormatCode, pgtype.TextFormatCode} {
+		for _, ragged := range [][][][]int32{
+			{{{1}}, {{2, 3}}},
+			{{{1, 2}}, {{3}}},
+			{{{1}, {2}}, {{3}}},
+		} {
+			_, err := pgtype.NewMap().Encode(pgtype.Int4ArrayOID, format, ragged, nil)
+			require.Errorf(t, err, "format %d: %v", format, ragged)
+		}
+	}
+}
+
+// The previous contents of a scan target are replaced, so it does not matter if they are ragged.
+func TestArrayCodecScanMultipleDimensionsIntoRaggedTarget(t *testing.T) {
+	m := pgtype.NewMap()
+	want := [][]int32{{7, 8}, {9, 10}}
+
+	for _, format := range []int16{pgtype.BinaryFormatCode, pgtype.TextFormatCode} {
+		buf, err := m.Encode(pgtype.Int4ArrayOID, format, want, nil)
+		require.NoError(t, err)
+
+		got := [][]int32{{1}, {2, 3}}
+		err = m.Scan(pgtype.Int4ArrayOID, format, buf, &got)
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+	}
+}
+
+// Whether a slice is ragged depends on its value, but encode plans are memoized by type. A ragged slice must be rejected
+// even when the plan for its type was memoized while encoding a rectangular slice.
+func TestArrayCodecEncodeMultipleDimensionsRaggedAfterRectangular(t *testing.T) {
+	formats := []struct {
+		name string
+		code int16
+	}{
+		{name: "binary", code: pgtype.BinaryFormatCode},
+		{name: "text", code: pgtype.TextFormatCode},
+	}
+
+	tests := []struct {
+		name        string
+		rectangular any
+		ragged      any
+	}{
+		{name: "first shorter", rectangular: [][]int32{{1, 2}, {3, 4}}, ragged: [][]int32{{1}, {2, 3}}},
+		{name: "first longer", rectangular: [][]int32{{1, 2}, {3, 4}}, ragged: [][]int32{{1, 2}, {3}}},
+		{name: "first empty", rectangular: [][]int32{{1, 2}, {3, 4}}, ragged: [][]int32{{}, {1}}},
+		{name: "last nil", rectangular: [][]int32{{1, 2}, {3, 4}}, ragged: [][]int32{{1}, nil}},
+		{name: "innermost of three dimensions", rectangular: [][][]int32{{{1}, {2}}}, ragged: [][][]int32{{{1}, {2, 3}}}},
+		{name: "across three dimensions", rectangular: [][][]int32{{{1}}, {{2}}}, ragged: [][][]int32{{{1}}, {{2, 3}}}},
+		{name: "pointer to slice", rectangular: &[][]int32{{1, 2}, {3, 4}}, ragged: &[][]int32{{1}, {2, 3}}},
+	}
+
+	for _, format := range formats {
+		for _, tt := range tests {
+			t.Run(tt.name+"/"+format.name, func(t *testing.T) {
+				m := pgtype.NewMap()
+				want, err := m.Encode(pgtype.Int4ArrayOID, format.code, tt.rectangular, nil)
+				require.NoError(t, err)
+
+				_, err = m.Encode(pgtype.Int4ArrayOID, format.code, tt.ragged, nil)
+				require.ErrorContains(t, err, "ragged")
+
+				// The memoized plan must still work for rectangular slices.
+				got, err := m.Encode(pgtype.Int4ArrayOID, format.code, tt.rectangular, nil)
+				require.NoError(t, err)
+				require.Equal(t, want, got)
+			})
+		}
+	}
+}
+
 // https://github.com/jackc/pgx/issues/2761
 func TestArrayCodecEncodePlanMemoization(t *testing.T) {
 	f := 3.0
