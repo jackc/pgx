@@ -13,6 +13,9 @@
   `AfterConnect` rejects a newly established connection. These fixes do not change legacy retry ordering.
 * `pgconn.ConnectConfig` now captures `OnNotice`, `OnNotification` and `OnPgError` while connecting. Changing them on the
   `Config` afterwards no longer affects existing connections.
+* pgtype: fix scanning text format `numeric`, `float4` and `float8` whole numbers such as `5.00` and `1e+15` into Go
+  integers. This affected `QueryExecModeExec` and `QueryExecModeSimpleProtocol`. The text and binary formats now accept
+  the same values.
 
 # 5.13.0 (November 11, 2026)
 

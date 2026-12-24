@@ -193,7 +193,7 @@ func (Float4Codec) PlanScan(m *Map, oid uint32, format int16, target any) ScanPl
 		case Float64Scanner:
 			return scanPlanTextAnyToFloat64Scanner{}
 		case Int64Scanner:
-			return scanPlanTextAnyToInt64Scanner{}
+			return scanPlanTextFloat4ToInt64Scanner{}
 		}
 	}
 
@@ -252,10 +252,9 @@ func (scanPlanBinaryFloat4ToInt64Scanner) Scan(src []byte, dst any) error {
 	}
 
 	ui32 := int32(raw)
-	f32 := math.Float32frombits(uint32(ui32))
-	i64 := int64(f32)
-	if f32 != float32(i64) {
-		return fmt.Errorf("cannot losslessly convert %v to int64", f32)
+	i64, err := floatToInt64(math.Float32frombits(uint32(ui32)))
+	if err != nil {
+		return err
 	}
 
 	return s.ScanInt64(Int8{Int64: i64, Valid: true})
@@ -297,6 +296,30 @@ func (scanPlanTextAnyToFloat32) Scan(src []byte, dst any) error {
 	*f = float32(n)
 
 	return nil
+}
+
+type scanPlanTextFloat4ToInt64Scanner struct{}
+
+func (scanPlanTextFloat4ToInt64Scanner) Scan(src []byte, dst any) error {
+	s := dst.(Int64Scanner)
+
+	if src == nil {
+		return s.ScanInt64(Int8{})
+	}
+
+	// This must be parsed as a float32. The text only has enough digits to identify the float32 value, so parsing it as a
+	// float64 can give a different integer.
+	f64, err := strconv.ParseFloat(string(src), 32)
+	if err != nil {
+		return err
+	}
+
+	i64, err := floatToInt64(float32(f64))
+	if err != nil {
+		return err
+	}
+
+	return s.ScanInt64(Int8{Int64: i64, Valid: true})
 }
 
 func (c Float4Codec) DecodeDatabaseSQLValue(m *Map, oid uint32, format int16, src []byte) (driver.Value, error) {

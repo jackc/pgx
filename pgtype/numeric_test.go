@@ -399,6 +399,73 @@ func TestNumericInt64Valuer(t *testing.T) {
 	}
 }
 
+func TestNumericScanInteger(t *testing.T) {
+	pgxtest.RunValueRoundTripTests(context.Background(), t, defaultConnTestRunner, nil, "numeric(10,2)", []pgxtest.ValueRoundTripTest{
+		{Param: mustParseNumeric(t, "5"), Result: new(int64), Test: isExpectedEq(int64(5))},
+		{Param: mustParseNumeric(t, "-5"), Result: new(int32), Test: isExpectedEq(int32(-5))},
+		{Param: mustParseNumeric(t, "0"), Result: new(int), Test: isExpectedEq(0)},
+		{Param: mustParseNumeric(t, "5"), Result: new(uint8), Test: isExpectedEq(uint8(5))},
+		{Param: mustParseNumeric(t, "5"), Result: new(uint64), Test: isExpectedEq(uint64(5))},
+		{Param: mustParseNumeric(t, "5"), Result: new(pgtype.Int8), Test: isExpectedEq(pgtype.Int8{Int64: 5, Valid: true})},
+		{Param: nil, Result: new(pgtype.Int8), Test: isExpectedEq(pgtype.Int8{})},
+	})
+
+	pgxtest.RunValueRoundTripTests(context.Background(), t, defaultConnTestRunner, nil, "numeric(10,2)[]", []pgxtest.ValueRoundTripTest{
+		{Param: "{5,-6}", Result: new([]int64), Test: func(v any) bool { return reflect.DeepEqual(v, []int64{5, -6}) }},
+	})
+}
+
+func TestNumericScanInt64TextMatchesBinary(t *testing.T) {
+	m := pgtype.NewMap()
+
+	for _, tt := range []struct {
+		text   string
+		result int64
+		ok     bool
+	}{
+		{text: "0", result: 0, ok: true},
+		{text: "0.000", result: 0, ok: true},
+		{text: "5", result: 5, ok: true},
+		{text: "5.00", result: 5, ok: true},
+		{text: "-5.00", result: -5, ok: true},
+		{text: "100.0", result: 100, ok: true},
+		{text: "9223372036854775807", result: math.MaxInt64, ok: true},
+		{text: "9223372036854775807.00", result: math.MaxInt64, ok: true},
+		{text: "-9223372036854775808.00", result: math.MinInt64, ok: true},
+		{text: "9223372036854775808"},
+		{text: "9223372036854775808.00"},
+		{text: "-9223372036854775809.00"},
+		{text: "1.5"},
+		{text: "-0.01"},
+		{text: "NaN"},
+		{text: "Infinity"},
+		{text: "-Infinity"},
+	} {
+		t.Run(tt.text, func(t *testing.T) {
+			src, err := m.Encode(pgtype.NumericOID, pgtype.BinaryFormatCode, mustParseNumeric(t, tt.text), nil)
+			require.NoError(t, err)
+
+			var fromText, fromBinary int64
+			textErr := m.Scan(pgtype.NumericOID, pgtype.TextFormatCode, []byte(tt.text), &fromText)
+			binaryErr := m.Scan(pgtype.NumericOID, pgtype.BinaryFormatCode, src, &fromBinary)
+
+			if !tt.ok {
+				require.Error(t, binaryErr)
+				require.EqualError(t, textErr, binaryErr.Error())
+				return
+			}
+
+			require.NoError(t, textErr)
+			require.NoError(t, binaryErr)
+			require.Equal(t, tt.result, fromText)
+			require.Equal(t, tt.result, fromBinary)
+		})
+	}
+
+	require.Error(t, m.Scan(pgtype.NumericOID, pgtype.TextFormatCode, []byte("abc"), new(int64)))
+	require.Error(t, m.Scan(pgtype.NumericOID, pgtype.TextFormatCode, []byte("256.00"), new(uint8)))
+}
+
 func TestNumericCodecFuzz(t *testing.T) {
 	skipCockroachDB(t, "server formats numeric text format differently")
 

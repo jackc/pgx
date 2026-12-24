@@ -231,7 +231,7 @@ func (Float8Codec) PlanScan(m *Map, oid uint32, format int16, target any) ScanPl
 		case Float64Scanner:
 			return scanPlanTextAnyToFloat64Scanner{}
 		case Int64Scanner:
-			return scanPlanTextAnyToInt64Scanner{}
+			return scanPlanTextFloat8ToInt64Scanner{}
 		}
 	}
 
@@ -290,13 +290,25 @@ func (scanPlanBinaryFloat8ToInt64Scanner) Scan(src []byte, dst any) error {
 	}
 
 	ui64 := int64(raw)
-	f64 := math.Float64frombits(uint64(ui64))
-	i64 := int64(f64)
-	if f64 != float64(i64) {
-		return fmt.Errorf("cannot losslessly convert %v to int64", f64)
+	i64, err := floatToInt64(math.Float64frombits(uint64(ui64)))
+	if err != nil {
+		return err
 	}
 
 	return s.ScanInt64(Int8{Int64: i64, Valid: true})
+}
+
+// floatToInt64 converts f to an int64. It returns an error if f is not a whole number in the range of int64.
+func floatToInt64[T float32 | float64](f T) (int64, error) {
+	f64 := float64(f)
+
+	// The range must be checked before converting because the result of converting an out of range float to an integer
+	// depends on the platform. 1<<63 is used because math.MaxInt64 is not representable as a float64.
+	if !(f64 >= -1<<63 && f64 < 1<<63) || f64 != math.Trunc(f64) {
+		return 0, fmt.Errorf("cannot losslessly convert %v to int64", f)
+	}
+
+	return int64(f64), nil
 }
 
 type scanPlanBinaryFloat8ToTextScanner struct{}
@@ -352,6 +364,29 @@ func (scanPlanTextAnyToFloat64Scanner) Scan(src []byte, dst any) error {
 	}
 
 	return s.ScanFloat64(Float8{Float64: n, Valid: true})
+}
+
+type scanPlanTextFloat8ToInt64Scanner struct{}
+
+func (scanPlanTextFloat8ToInt64Scanner) Scan(src []byte, dst any) error {
+	s := dst.(Int64Scanner)
+
+	if src == nil {
+		return s.ScanInt64(Int8{})
+	}
+
+	// PostgreSQL uses scientific notation for large values, so this cannot be parsed as an integer.
+	f64, err := strconv.ParseFloat(string(src), 64)
+	if err != nil {
+		return err
+	}
+
+	i64, err := floatToInt64(f64)
+	if err != nil {
+		return err
+	}
+
+	return s.ScanInt64(Int8{Int64: i64, Valid: true})
 }
 
 func (c Float8Codec) DecodeDatabaseSQLValue(m *Map, oid uint32, format int16, src []byte) (driver.Value, error) {

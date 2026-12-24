@@ -734,7 +734,7 @@ func (NumericCodec) PlanScan(m *Map, oid uint32, format int16, target any) ScanP
 		case Float64Scanner:
 			return scanPlanTextAnyToFloat64Scanner{}
 		case Int64Scanner:
-			return scanPlanTextAnyToInt64Scanner{}
+			return scanPlanTextNumericToInt64Scanner{}
 		}
 	}
 
@@ -887,6 +887,12 @@ func (scanPlanBinaryNumericToInt64Scanner) Scan(src []byte, dst any) error {
 		return err
 	}
 
+	return scanNumericToInt64Scanner(&n, scanner)
+}
+
+// scanNumericToInt64Scanner scans n, which must be valid, into scanner. It returns an error if n is not a whole number in
+// the range of int64.
+func scanNumericToInt64Scanner(n *Numeric, scanner Int64Scanner) error {
 	bigInt, err := n.toBigInt()
 	if err != nil {
 		return err
@@ -969,6 +975,30 @@ func (scanPlanTextAnyToNumericScanner) Scan(src []byte, dst any) error {
 	}
 
 	return scanner.ScanNumeric(Numeric{Int: num, Exp: exp, Valid: true})
+}
+
+type scanPlanTextNumericToInt64Scanner struct{}
+
+func (scanPlanTextNumericToInt64Scanner) Scan(src []byte, dst any) error {
+	scanner := dst.(Int64Scanner)
+
+	if src == nil {
+		return scanner.ScanInt64(Int8{})
+	}
+
+	// Avoid the cost of a Numeric when there is no decimal point.
+	if n, err := strconv.ParseInt(string(src), 10, 64); err == nil {
+		return scanner.ScanInt64(Int8{Int64: n, Valid: true})
+	}
+
+	var n Numeric
+
+	err := scanPlanTextAnyToNumericScanner{}.Scan(src, &n)
+	if err != nil {
+		return err
+	}
+
+	return scanNumericToInt64Scanner(&n, scanner)
 }
 
 func (c NumericCodec) DecodeDatabaseSQLValue(m *Map, oid uint32, format int16, src []byte) (driver.Value, error) {
