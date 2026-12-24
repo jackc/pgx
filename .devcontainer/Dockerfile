@@ -10,7 +10,7 @@ FROM mcr.microsoft.com/devcontainers/base:ubuntu24.04
 # per-checkout model replaces. create_main_cluster must be set BEFORE the packages are installed,
 # since the cluster is created by their post-install script.
 #
-# The client is 18, the newest major: libpq is backward compatible, so one psql and one pg_isready
+# The client is 19, the newest major: libpq is backward compatible, so one psql and one pg_isready
 # serve all five servers.
 #
 # The grep either side of the sed is not belt-and-braces. `sed -i s/.../.../` exits 0 when it
@@ -24,10 +24,10 @@ RUN apt-get update && apt-get install -y postgresql-common \
     && sed -i 's/^#*\s*create_main_cluster.*/create_main_cluster = false/' \
         /etc/postgresql-common/createcluster.conf \
     && grep -qx 'create_main_cluster = false' /etc/postgresql-common/createcluster.conf \
-    && apt-get install -y postgresql-client-18 \
-        postgresql-14 postgresql-15 postgresql-16 postgresql-17 postgresql-18 \
-        postgresql-contrib-14 postgresql-contrib-15 postgresql-contrib-16 \
-        postgresql-contrib-17 postgresql-contrib-18 \
+    && apt-get install -y postgresql-client-19 \
+        postgresql-15 postgresql-16 postgresql-17 postgresql-18 postgresql-19 \
+        postgresql-contrib-15 postgresql-contrib-16 postgresql-contrib-17 \
+        postgresql-contrib-18 postgresql-contrib-19 \
     && rm -rf /var/lib/apt/lists/*
 
 # Build dependencies for the toolchain mise provisions from source.

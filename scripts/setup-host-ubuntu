@@ -91,5 +91,5 @@ if [ "$(
     exit 1
 fi
 "${SUDO[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y \
-    postgresql-client-18 postgresql-{14,15,16,17,18} postgresql-contrib-{14,15,16,17,18}
+    postgresql-client-19 postgresql-{15,16,17,18,19} postgresql-contrib-{15,16,17,18,19}
 remove_cluster_override

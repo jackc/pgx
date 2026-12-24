@@ -22,9 +22,10 @@
 # A listening port does NOT move an existing allocation — it may well belong to this checkout's
 # own running services. Moving is always the explicit `--overwrite` above.
 #
-# APPEND new entries at the END. Ports are assigned consecutively in the order below, so inserting
-# or reordering renumbers the existing ones — which invalidates every saved allocation and forces
-# each checkout to overwrite. Appending is compatible and costs nothing.
+# APPEND new entries at the END, or rename a retired one in place. Ports are assigned consecutively
+# in the order below, so inserting, removing or reordering renumbers the existing ones — which
+# invalidates every saved allocation and forces each checkout to overwrite. Appending and renaming
+# are compatible and cost nothing.
 
 version = 1
 
@@ -40,8 +41,10 @@ bind_address = "127.0.0.1"
 # One PostgreSQL cluster per major (scripts/devdb.rb). All five share one Unix socket directory —
 # sockets are named .s.PGSQL.<port>, so the port is what distinguishes them, exactly as the
 # devcontainer's shared /var/run/postgresql volume worked.
+#
+# PGPORT_19 comes first because it took over the slot of the retired PGPORT_14.
 [[ports]]
-name = "PGPORT_14"
+name = "PGPORT_19"
 
 [[ports]]
 name = "PGPORT_15"

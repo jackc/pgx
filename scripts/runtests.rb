@@ -4,14 +4,14 @@
 # scripts/runtests.rb — run the pgx test suite against one database target, or all of them.
 # This is what ./test.sh and `mise run test` both call.
 #
-#   ./test.sh                       PostgreSQL 18 (the default target)
-#   ./test.sh pg14                  PostgreSQL 14
+#   ./test.sh                       PostgreSQL 19 (the default target)
+#   ./test.sh pg15                  PostgreSQL 15
 #   ./test.sh crdb                  CockroachDB
 #   ./test.sh all                   every target, sequentially
 #   ./test.sh pg16 -run TestConnect any trailing arguments go to `go test`
 #
 # The PGX_TEST_* environment for each target comes from scripts/lib/test_targets.rb — the single
-# definition, also used to write .dev/derived.env. PostgreSQL 18 normally stays running; another
+# definition, also used to write .dev/derived.env. PostgreSQL 19 normally stays running; another
 # target is started on demand and stopped after the run unless a developer prewarmed it.
 
 require_relative "lib/dev_services"

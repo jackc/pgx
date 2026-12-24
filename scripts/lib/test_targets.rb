@@ -38,7 +38,7 @@ module TestTargets
     "'" + value.gsub(/[\\']/) { |char| "\\#{char}" } + "'"
   end
 
-  # "pg14".."pg18", "crdb" — the order ./test.sh all runs them in.
+  # "pg15".."pg19", "crdb" — the order ./test.sh all runs them in.
   def names = DevPaths::PG_MAJORS.map { |m| "pg#{m}" } + ["crdb"]
 
   def default = "pg#{DevPaths::DEFAULT_PG_MAJOR}"
@@ -70,8 +70,8 @@ module TestTargets
   # rather than replacing it, and mise exports the DEFAULT (PostgreSQL) target's whole set into
   # every shell in this checkout. Handing `go test` only crdb's single variable therefore left ten
   # others — the TLS, SCRAM, MD5, plain-password and unix-socket strings, and PGX_SSL_PASSWORD —
-  # still pointing at PostgreSQL 18. `./test.sh crdb` ran those tests against PostgreSQL and
-  # reported them as CockroachDB passes; stop pg18 and the same run failed instead.
+  # still pointing at PostgreSQL 19. `./test.sh crdb` ran those tests against PostgreSQL and
+  # reported them as CockroachDB passes; stop pg19 and the same run failed instead.
   #
   # Anything a developer sets themselves (PGX_TEST_PGBOUNCER_CONN_STRING, say) is deliberately left
   # alone: this only clears what this file is responsible for.
