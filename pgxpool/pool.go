@@ -208,7 +208,7 @@ type Config struct {
 	// Similar to MinConns, the pool might temporarily dip below MinIdleConns after connection closes.
 	MinIdleConns int32
 
-	// HealthCheckPeriod is the duration between checks of the health of idle connections.
+	// HealthCheckPeriod is the duration between checks of the health of idle connections. It must be greater than 0.
 	// The default is 1 minute.
 	HealthCheckPeriod time.Duration
 
@@ -264,6 +264,12 @@ func NewWithConfig(ctx context.Context, config *Config) (*Pool, error) {
 	// zero values.
 	if !config.createdByParseConfig {
 		panic("config must be created by ParseConfig")
+	}
+
+	// Check here rather than in ParseConfig because the field may be changed after parsing. time.NewTicker would panic in
+	// the background health check goroutine.
+	if config.HealthCheckPeriod <= 0 {
+		return nil, errors.New("HealthCheckPeriod must be greater than 0")
 	}
 
 	beforeConnect := config.BeforeConnect
@@ -403,7 +409,7 @@ func newPool(ctx context.Context, config *Config, factory func(context.Context) 
 //   - pool_min_idle_conns: integer 0 or greater (default 0)
 //   - pool_max_conn_lifetime: duration string (default 1 hour)
 //   - pool_max_conn_idle_time: duration string (default 30 minutes)
-//   - pool_health_check_period: duration string (default 1 minute)
+//   - pool_health_check_period: duration string greater than 0 (default 1 minute)
 //   - pool_max_conn_lifetime_jitter: duration string (default 0)
 //   - pool_ping_timeout: duration string (default 0, meaning no timeout)
 //

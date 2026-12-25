@@ -1875,3 +1875,33 @@ func TestPoolCollectRowsStructAndRowPlan(t *testing.T) {
 	require.Equal(t, 1, initCalls)
 	require.Equal(t, Item{ID: 50, Name: "name_50"}, items2[49])
 }
+
+// https://github.com/jackc/pgx/issues/2770
+func TestNewWithConfigRejectsNonPositiveHealthCheckPeriod(t *testing.T) {
+	t.Parallel()
+
+	// No connection is attempted, so no server is needed.
+	const connString = "host=127.0.0.1 port=1 user=x dbname=x"
+
+	for _, period := range []string{"0s", "-1m"} {
+		t.Run(period, func(t *testing.T) {
+			t.Parallel()
+
+			fromString, err := pgxpool.ParseConfig(connString + " pool_health_check_period=" + period)
+			require.NoError(t, err)
+
+			setAfterParse, err := pgxpool.ParseConfig(connString)
+			require.NoError(t, err)
+			setAfterParse.HealthCheckPeriod, err = time.ParseDuration(period)
+			require.NoError(t, err)
+
+			for _, config := range []*pgxpool.Config{fromString, setAfterParse} {
+				pool, err := pgxpool.NewWithConfig(context.Background(), config)
+				if pool != nil {
+					defer pool.Close()
+				}
+				require.ErrorContains(t, err, "HealthCheckPeriod must be greater than 0")
+			}
+		})
+	}
+}
