@@ -159,6 +159,35 @@ func TestNewQuery(t *testing.T) {
 			expected: sanitize.Query{Parts: []sanitize.Part{"select $abc + ", 1}},
 		},
 		{
+			// $$ at the end of an unquoted identifier is part of the name. It must not open a dollar-quoted string,
+			// or the real dollar-quoted string that follows would be scanned as raw SQL and its $1 substituted.
+			// https://github.com/jackc/pgx/security/advisories/GHSA-xj8m-whmx-jxhc
+			sql:      "select 1 as column$$, $$x $1 x$$, $1",
+			expected: sanitize.Query{Parts: []sanitize.Part{"select 1 as column$$, $$x $1 x$$, ", 1}},
+		},
+		{
+			// Same with a tagged dollar quote.
+			sql:      "select 1 as column$tag$, $tag$x $1 x$tag$, $1",
+			expected: sanitize.Query{Parts: []sanitize.Part{"select 1 as column$tag$, $tag$x $1 x$tag$, ", 1}},
+		},
+		{
+			// An identifier ending in e directly before a quote is a type name followed by a standard string, not
+			// the start of an E'' escape string. The backslash does not escape the closing quote, so the next
+			// string is still a string and its $1 is not a placeholder. Same root cause as the dollar-quote cases
+			// above: https://github.com/jackc/pgx/security/advisories/GHSA-xj8m-whmx-jxhc
+			sql:      `select name'a\', ' $1 ', $1`,
+			expected: sanitize.Query{Parts: []sanitize.Part{`select name'a\', ' $1 ', `, 1}},
+		},
+		{
+			sql:      `select NAME'a\', ' $1 ', $1`,
+			expected: sanitize.Query{Parts: []sanitize.Part{`select NAME'a\', ' $1 ', `, 1}},
+		},
+		{
+			// A real escape string still treats the backslash as an escape.
+			sql:      `select name e'a\', $1 ', $1`,
+			expected: sanitize.Query{Parts: []sanitize.Part{`select name e'a\', $1 ', `, 1}},
+		},
+		{
 			// Overflow-sized placeholder number must not wrap: it should be
 			// preserved as some value that Sanitize will reject with
 			// "insufficient arguments" rather than silently wrapping to a

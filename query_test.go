@@ -2370,6 +2370,68 @@ func TestConnQuerySanitizeSQLWithDollarQuotesStrings(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// The simple protocol sanitizer has to agree with PostgreSQL about where an unquoted identifier ends. If it does not,
+// it loses track of which later text is inside a string literal, and substitutes an argument into the literal where
+// the argument's own content can close it.
+//
+// https://github.com/jackc/pgx/security/advisories/GHSA-xj8m-whmx-jxhc
+func TestConnQuerySanitizeSQLWithUnquotedIdentifierBeforeStringLiteral(t *testing.T) {
+	t.Parallel()
+	skipCockroachDB(t, "CockroachDB auto commits DDL by default")
+
+	conn := mustConnectString(t, os.Getenv("PGX_TEST_DATABASE"))
+	defer closeConn(t, conn)
+
+	ctx := t.Context()
+
+	tests := []struct {
+		name        string
+		sql         string
+		attackValue string
+		literal     string
+	}{
+		{
+			name:        "identifier ending in $$",
+			sql:         `select 1 as column$$, $$x $1 x$$, $1`,
+			attackValue: `$$; drop table canary; --`,
+			literal:     `x $1 x`,
+		},
+		{
+			name:        "identifier ending in $tag$",
+			sql:         `select 1 as column$tag$, $tag$x $1 x$tag$, $1`,
+			attackValue: `$tag$; drop table canary; --`,
+			literal:     `x $1 x`,
+		},
+		{
+			name:        "type name ending in e before string ending in backslash",
+			sql:         `select length(name'a\'), ' $1 ', $1`,
+			attackValue: `; drop table canary; --`,
+			literal:     ` $1 `,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tx, err := conn.Begin(ctx)
+			require.NoError(t, err)
+			defer tx.Rollback(ctx)
+
+			_, err = tx.Exec(ctx, `create table canary(id text primary key)`)
+			require.NoError(t, err)
+
+			var n int32
+			var literal, arg string
+			err = tx.QueryRow(ctx, tt.sql, pgx.QueryExecModeSimpleProtocol, tt.attackValue).Scan(&n, &literal, &arg)
+			require.NoError(t, err)
+			require.Equal(t, tt.literal, literal)
+			require.Equal(t, tt.attackValue, arg)
+
+			_, err = tx.Exec(ctx, `select * from canary`)
+			require.NoError(t, err)
+		})
+	}
+}
+
 type byteCounterConn struct {
 	conn         net.Conn
 	bytesRead    int
