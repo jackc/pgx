@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net"
 	"os"
 	"reflect"
 	"regexp"
@@ -20,7 +21,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/internal/pgmock"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgproto3"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jackc/pgx/v5/stdlib"
@@ -1562,5 +1565,87 @@ func TestRowsColumnTypeLength(t *testing.T) {
 			}
 
 		}
+	})
+}
+
+// https://github.com/jackc/pgx/issues/1830
+func TestQuerySimpleProtocolReadyWithoutResult(t *testing.T) {
+	t.Parallel()
+
+	openMockDB := func(t *testing.T, steps ...pgmock.Step) (*sql.DB, <-chan error) {
+		t.Helper()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		t.Cleanup(cancel)
+
+		client, server := net.Pipe()
+		t.Cleanup(func() {
+			client.Close()
+			server.Close()
+		})
+		deadline, _ := ctx.Deadline()
+		require.NoError(t, server.SetDeadline(deadline))
+
+		allSteps := []pgmock.Step{
+			pgmock.ExpectAnyMessage(&pgproto3.StartupMessage{}),
+			pgmock.SendMessage(&pgproto3.AuthenticationOk{}),
+			pgmock.SendMessage(&pgproto3.ParameterStatus{Name: "standard_conforming_strings", Value: "on"}),
+			pgmock.SendMessage(&pgproto3.ParameterStatus{Name: "client_encoding", Value: "UTF8"}),
+			pgmock.SendMessage(&pgproto3.ReadyForQuery{TxStatus: 'I'}),
+		}
+		allSteps = append(allSteps, steps...)
+		allSteps = append(allSteps, pgmock.ExpectMessage(&pgproto3.Terminate{}))
+
+		script := &pgmock.Script{Steps: allSteps}
+		serverDone := make(chan error, 1)
+		go func() {
+			serverDone <- script.Run(pgproto3.NewBackend(server, server))
+		}()
+
+		config, err := pgx.ParseConfig("host=localhost sslmode=disable")
+		require.NoError(t, err)
+		config.DialFunc = func(context.Context, string, string) (net.Conn, error) { return client, nil }
+		config.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
+
+		db := stdlib.OpenDB(*config)
+		db.SetMaxOpenConns(1)
+		return db, serverDone
+	}
+
+	t.Run("QueryRow", func(t *testing.T) {
+		t.Parallel()
+
+		db, serverDone := openMockDB(t,
+			pgmock.ExpectAnyMessage(&pgproto3.Query{}),
+			pgmock.SendMessage(&pgproto3.ReadyForQuery{TxStatus: 'I'}),
+		)
+
+		var n int
+		err := db.QueryRowContext(context.Background(), "select 1").Scan(&n)
+		require.ErrorIs(t, err, sql.ErrNoRows)
+
+		require.NoError(t, db.Close())
+		require.NoError(t, <-serverDone)
+	})
+
+	t.Run("Query", func(t *testing.T) {
+		t.Parallel()
+
+		db, serverDone := openMockDB(t,
+			pgmock.ExpectAnyMessage(&pgproto3.Query{}),
+			pgmock.SendMessage(&pgproto3.ReadyForQuery{TxStatus: 'I'}),
+		)
+
+		rows, err := db.QueryContext(context.Background(), "select 1")
+		require.NoError(t, err)
+		cols, err := rows.Columns()
+		require.NoError(t, err)
+		require.Empty(t, cols)
+		require.False(t, rows.Next())
+		require.NoError(t, rows.Err())
+		require.NoError(t, rows.Close())
+
+		require.NoError(t, db.Close())
+		require.NoError(t, <-serverDone)
 	})
 }
