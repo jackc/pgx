@@ -9,6 +9,14 @@
 * New-path behavior includes logical host/address scheduling, hostaddr, host/address balancing, per-host password
   matching, phase-aware transport retries, full prefer-standby passes, selected-endpoint cancellation, strict client
   parameter validation, and TLS/authentication policy enforcement. See [migration and capabilities](CONNECTION_STRATEGY.md).
+* **`sslmode=verify-ca` without a root certificate accepted a certificate for any host name**
+  ([GHSA-w722-7wvf-5whx](https://github.com/jackc/pgx/security/advisories/GHSA-w722-7wvf-5whx)).
+  With `sslmode=verify-ca` and no root certificate (`sslrootcert`, `PGSSLROOTCERT`, `~/.postgresql/root.crt`, or
+  `TLSConfig.RootCAs`), `ParseConfig` verified the server certificate against the system roots without checking the host
+  name. An attacker on the network path with any publicly trusted certificate could impersonate the server and capture
+  the password. In this configuration `verify-ca` now also verifies the host name, the same as `verify-full`. This may
+  affect existing applications: connections whose host does not match the server certificate now fail. Configure the
+  server's root certificate to keep `verify-ca` behavior. `verify-ca` with a root certificate is unchanged.
 * Fix cleanup when a legacy `AfterNetConnect` wrapper returns an error or nil connection, and when stdlib's legacy
   `AfterConnect` rejects a newly established connection. These fixes do not change legacy retry ordering.
 * `pgconn.ConnectConfig` now captures `OnNotice`, `OnNotification` and `OnPgError` while connecting. Changing them on the

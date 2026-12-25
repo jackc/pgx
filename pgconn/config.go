@@ -350,6 +350,11 @@ func NetworkAddress(host string, port uint16) (network, address string) {
 // When multiple hosts are specified, libpq allows them to have different passwords set via the .pgpass file. pgconn
 // does not.
 //
+// When sslmode is verify-ca or verify-full and no root certificate is configured (sslrootcert, PGSSLROOTCERT, or the
+// default root.crt file), libpq fails. ParseConfig verifies the server certificate against the system roots instead.
+// Because anyone can get a certificate from a system-trusted CA for a host they control, verify-ca then also verifies
+// the host name, the same as verify-full. Roots assigned to TLSConfig.RootCAs count as configured roots.
+//
 // URL query parameters that libpq does not recognize cause libpq to fail with an "invalid URI query parameter" error.
 // ParseConfig accepts them: they become runtime parameters or pgx-specific options (e.g. pool_max_conns).
 //
@@ -926,12 +931,27 @@ func (c *Config) configTLS(settings map[string]string, thisHost string, parseCon
 				Roots:         tlsConfig.RootCAs,
 				Intermediates: x509.NewCertPool(),
 			}
+			// Without roots the chain is verified against the system roots.
+			// Anyone can get a certificate from a system-trusted CA for a
+			// host they control, so the host name must be verified too, as
+			// it is for sslrootcert=system. RootCAs is read here rather
+			// than in ParseConfig because it may be assigned afterwards.
+			if opts.Roots == nil {
+				opts.DNSName = tlsConfig.ServerName
+				if opts.DNSName == "" {
+					opts.DNSName = host
+				}
+			}
 			// Skip the first cert because it's the leaf. All others
 			// are intermediates.
 			for _, cert := range certs[1:] {
 				opts.Intermediates.AddCert(cert)
 			}
 			_, err := certs[0].Verify(opts)
+			var hostnameErr x509.HostnameError
+			if errors.As(err, &hostnameErr) {
+				return fmt.Errorf("sslmode=verify-ca without a root certificate uses the system roots and verifies the host name: %w", err)
+			}
 			return err
 		}
 	case "verify-full":
