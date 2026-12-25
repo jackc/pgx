@@ -1,4 +1,44 @@
-# Unreleased
+# 5.14.0 (December 24, 2026)
+
+This release fixes three security vulnerabilities. Affected applications should upgrade to v5.14.0; see Security Fixes
+below.
+
+It also adds the opt-in `Connect2` connection strategy, PostgreSQL 19 support, raw backend message reads in `pgproto3`,
+and more control over `tracelog` output. PostgreSQL 14 is no longer supported. See Security Fixes and Changes for
+behavior that may affect existing applications.
+
+## Security Fixes
+
+* **`sslmode=verify-ca` without a root certificate accepted a certificate for any host name**
+  ([GHSA-w722-7wvf-5whx](https://github.com/jackc/pgx/security/advisories/GHSA-w722-7wvf-5whx), high severity).
+  In pgx v5 before v5.14.0, with `sslmode=verify-ca` and no root certificate (`sslrootcert`, `PGSSLROOTCERT`,
+  `~/.postgresql/root.crt`, or `TLSConfig.RootCAs`), `ParseConfig` verified the server certificate against the system
+  roots without checking the host name. An attacker on the network path with any publicly trusted certificate could
+  impersonate the server and capture the password. In this configuration `verify-ca` now also verifies the host name,
+  the same as `verify-full`. This may affect existing applications: connections whose host does not match the server
+  certificate now fail. Configure the server's root certificate to keep `verify-ca` behavior. `verify-ca` with a root
+  certificate is unchanged.
+  Reported by [Eurico Nicacio (@euriconicacio)](https://github.com/euriconicacio).
+* **SQL injection in simple protocol queries through unquoted identifiers**
+  ([GHSA-xj8m-whmx-jxhc](https://github.com/jackc/pgx/security/advisories/GHSA-xj8m-whmx-jxhc), medium severity).
+  In pgx v5 before v5.14.0, the argument sanitizer for the non-default simple protocol did not read an unquoted
+  identifier as a single token. It took `$$` or `$tag$` at the end of an identifier, such as `column$$`, as the start of
+  a dollar-quoted string, and an identifier ending in `e` directly before a quote, such as the type name in `name'a'`,
+  as the start of an `E''` escape string. A later string literal could then be read as SQL, and a placeholder such as
+  `$1` inside that literal was replaced with its argument. An attacker-controlled string argument could close the
+  literal and execute arbitrary SQL with the application's database privileges. The sanitizer now reads identifiers as
+  PostgreSQL does (Twiink). Extended-protocol modes are unaffected.
+  Reported by [Aditay Kumar (@adityasunny06help-coder)](https://github.com/adityasunny06help-coder).
+* **Row injection through oversized `CopyFrom` fields**
+  ([GHSA-6h54-xp68-7vc5](https://github.com/jackc/pgx/security/advisories/GHSA-6h54-xp68-7vc5), medium severity).
+  In pgx v5 before v5.14.0, `CopyFrom` wrote the length of each field as a 32-bit integer without checking its range. A
+  field encoded as 2^32+n bytes was sent with a length of n, and PostgreSQL read the rest of the value as further rows.
+  An attacker who could pass a single value of about 4 GiB to `CopyFrom`, and who knew the copied columns, could insert
+  rows of their choosing into the target table. `CopyFrom` now returns an error for a field larger than 1,073,741,822
+  bytes, the most PostgreSQL accepts.
+  Reported by [Zenco (@notzenco)](https://github.com/notzenco).
+
+## Features
 
 * Add the separate `Connect2` connection strategy using existing connection and pool types,
   private pool/stdlib factories, and fresh-input `OpenDB2` / `GetConnector2` adapters. The legacy APIs remain available.
@@ -9,23 +49,25 @@
 * New-path behavior includes logical host/address scheduling, hostaddr, host/address balancing, per-host password
   matching, phase-aware transport retries, full prefer-standby passes, selected-endpoint cancellation, strict client
   parameter validation, and TLS/authentication policy enforcement. See [migration and capabilities](CONNECTION_STRATEGY.md).
-* **`sslmode=verify-ca` without a root certificate accepted a certificate for any host name**
-  ([GHSA-w722-7wvf-5whx](https://github.com/jackc/pgx/security/advisories/GHSA-w722-7wvf-5whx)).
-  With `sslmode=verify-ca` and no root certificate (`sslrootcert`, `PGSSLROOTCERT`, `~/.postgresql/root.crt`, or
-  `TLSConfig.RootCAs`), `ParseConfig` verified the server certificate against the system roots without checking the host
-  name. An attacker on the network path with any publicly trusted certificate could impersonate the server and capture
-  the password. In this configuration `verify-ca` now also verifies the host name, the same as `verify-full`. This may
-  affect existing applications: connections whose host does not match the server certificate now fail. Configure the
-  server's root certificate to keep `verify-ca` behavior. `verify-ca` with a root certificate is unchanged.
-* Fix cleanup when a legacy `AfterNetConnect` wrapper returns an error or nil connection, and when stdlib's legacy
-  `AfterConnect` rejects a newly established connection. These fixes do not change legacy retry ordering.
-* `pgconn.ConnectConfig` now captures `OnNotice`, `OnNotification` and `OnPgError` while connecting. Changing them on the
-  `Config` afterwards no longer affects existing connections.
-* pgtype: fix scanning text format `numeric`, `float4` and `float8` whole numbers such as `5.00` and `1e+15` into Go
-  integers. This affected `QueryExecModeExec` and `QueryExecModeSimpleProtocol`. The text and binary formats now accept
-  the same values.
-* pgxpool: `ShouldPingParams.IdleDuration` no longer includes the time taken to establish the connection. By default, new
-  connections that took more than 1 second to establish were pinged immediately.
+  No changes are planned, but the new constructors are not yet covered by semantic version guarantees.
+* Support PostgreSQL 19.
+* Add `RowPlan` for custom `RowToFunc` implementations to prepare a plan on the first row collected by `CollectRows` or
+  `AppendRows` and reuse it for the following rows (Andrew Suffield)
+* pgconn: add `PgConn.ProtocolVersion` and `HijackedConn.ProtocolVersion`, which report the protocol version negotiated
+  with the server. `Construct` assumes 3.0 when `HijackedConn.ProtocolVersion` is zero (Minh Tu Le)
+* pgproto3: add `Frontend.ReceiveRaw`, `Frontend.PeekMessageType` and `RawBackendMessage` to receive backend messages
+  without decoding their bodies, for example to forward them unchanged. `ReceiveRaw` returns
+  `ErrRawReceiveUnavailable` when the message must be read with `Receive` (victoralejandro.sanzararat)
+* pgtype: accept the spellings PostgreSQL accepts for `numeric` `NaN` and infinity in the text format: any letter case,
+  `inf`, and an optional sign on infinity (Muhammad Dimas)
+* tracelog: add `TraceLog.QuerySuccessLogLevel` to choose the level at which successful queries and batch queries are
+  logged. The default remains `LogLevelInfo`, and `LogLevelNone` disables these messages (Quinos2003)
+* tracelog: add `TraceLogConfig.MaxLogArgsLen` to choose how many bytes of a string or `[]byte` query argument are
+  logged. The default remains 64 (sb123sb123)
+
+## Changes
+
+* PostgreSQL 14 is no longer supported. pgx is tested against PostgreSQL 15 through 19.
 * Fix `LoadTypes` resolving type names differently from `LoadType`. Both now treat names as SQL type names, so `COLOR`
   loads the type created by `create type COLOR`. `LoadTypes` is also faster, especially when JIT is enabled. This may
   affect existing applications:
@@ -34,6 +76,92 @@
   * Names of types outside the search path must include the schema. Previously, an unqualified name loaded the type from
     every schema.
   * A name that does not match a type is now an error. Previously, it was ignored.
+* `pgconn.ConnectConfig` now captures `OnNotice`, `OnNotification` and `OnPgError` while connecting. Changing them on the
+  `Config` afterwards no longer affects existing connections.
+* pgconn: reject a `NegotiateProtocolVersion` message that names a version above the requested maximum or the
+  nonexistent 3.1, matching libpq (Minh Tu Le)
+* pgtype: scanning an `interval` that does not fit in a `time.Duration` (about 292 years) now returns an error.
+  Previously it silently overflowed to a wrong value, often with the opposite sign (Felipe Sá)
+* pgtype: reject 36-character UUID strings that do not have hyphens in the standard positions. Previously the
+  characters in those positions were ignored, so the string parsed as a different UUID (thejesh23)
+* tracelog: a string query argument over the length limit is now cut to at most the limit, rather than up to 3 bytes
+  more, and an argument is logged whole if truncating it would not make it shorter (sb123sb123)
+* Update `puddle` to v2.2.4.
+
+## Performance Improvements
+
+* Cache row scan plans across the rows collected by `CollectRows` and `AppendRows`. `RowTo`, `RowToAddrOf` and the
+  `RowToStructBy*` functions benefit without changes to calling code (Andrew Suffield)
+* pgconn: queue pipeline requests without allocating once a connection's queues have grown to the pipeline's depth
+  (Timo Furrer)
+* pgtype: decode binary `numeric` values with a large weight or scale with a single multiplication or division by a
+  power of ten. A ten-byte value such as `'1e131071'::numeric * 1.5` previously took about 0.3 seconds of CPU to scan,
+  which a context deadline could not interrupt.
+* pgtype: encode `time.Time` as `date`, `timestamp` and `timestamptz` without an intermediate wrapper (g4lb)
+* pgtype: avoid copying the input when scanning text format `numeric` from a string.
+
+## Bug Fixes
+
+* Release the encoded parameters of the previous query when a connection is reused or idle. They were kept in memory
+  after each query, after batches, and after a parameter failed to encode (wanghansss22)
+* Simple protocol: do not treat `$1` within an unquoted identifier such as `value$1` as a placeholder, and accept
+  dollar-quote tags that contain U+FFFD (Twiink)
+* pgconn: do not report a failed `Pipeline.Flush` as safe to retry when an earlier flush had already sent a request
+  whose results were not fully read, as the server may have executed it (Harrison Crosse)
+* pgconn: after an error in a pipeline, discard the statement descriptions of skipped `SendQueryStatement` requests.
+  Previously, results after the next sync were read with the field names, OIDs and formats of an earlier request
+  (Guillaume Marty)
+* pgconn: do not send a cancel request when the server did not send `BackendKeyData`. `CancelRequest` now returns an
+  error without connecting (tony1233200)
+* pgconn: `MultiResultReader.NextResult` now stops at a terminal receive error, such as a timeout, instead of
+  attempting to receive again (Carey Lin)
+* pgconn: prepare SCRAM passwords with PostgreSQL's SASLprep rather than PRECIS OpaqueString. Some non-ASCII passwords
+  that work with psql failed to authenticate.
+* pgconn: fix a panic when a `DialFunc` returns both an error and a non-nil `net.Conn` holding a nil pointer, as one
+  that forwards `tls.Dial` does.
+* Fix cleanup when a legacy `AfterNetConnect` wrapper returns an error or nil connection, and when stdlib's legacy
+  `AfterConnect` rejects a newly established connection. These fixes do not change legacy retry ordering.
+* pgproto3: `SASLInitialResponse.Decode` now validates the initial response length against the message size instead of
+  ignoring it (waw666waw666), and `Encode` preserves an absent initial response.
+* pgtype: fix scanning text format `numeric`, `float4` and `float8` whole numbers such as `5.00` and `1e+15` into Go
+  integers. This affected `QueryExecModeExec` and `QueryExecModeSimpleProtocol`. The text and binary formats now accept
+  the same values.
+* pgtype: return an error when scanning a `float4` or `float8` outside the `int64` range into a Go integer. On some
+  platforms, such as arm64, the value was silently clamped.
+* pgtype: always reject ragged multi-dimensional slices when encoding arrays. A ragged slice could silently lose
+  elements or panic after a rectangular slice of the same type had been encoded, and slices of three or more
+  dimensions were not always detected.
+* pgtype: fix array encode plans being reused for slices of a different shape, for example `[][]float64` after
+  `[]*float64` or `[]any` had been encoded with the same `Map` (Lakshya Singh Panwar)
+* pgtype: keep the display scale when decoding a binary `numeric` zero, so `0.00` no longer becomes `0` when scanned
+  into a string or marshaled to JSON (sohailshk)
+* pgtype: allow `interval` fields of opposite signs to cancel when scanning into a `time.Duration`, rather than
+  reporting an overflow when a single field does not fit.
+* pgtype: return an error instead of panicking when scanning a text format composite with more fields than the target
+  `CompositeFields` has (Aurelien Pillevesse)
+* pgtype: return an error instead of panicking when text-encoding a `Bits` whose `Len` exceeds the bits in `Bytes`
+  (thejesh23)
+* pgtype: return an empty non-nil slice when text-encoding an empty `Bits`, so it is not sent as NULL (wanghao-SunSky)
+* pgtype: preserve the buffer when text-encoding an empty `Hstore`. An empty non-nil `Hstore` after another text
+  format parameter caused a panic (xgbtxy)
+* pgtype: strip and validate the version byte when decoding binary `ltree` values through `Rows.Values`, `any`,
+  `ltree[]` and `sql.Scanner` targets, and do not panic on an empty binary `ltree` value (xgbtxy)
+* pgtype: fix `Map.SQLScanner` for driver values other than `string` and `[]byte`. Every `int64`, `float64`, `bool` and
+  `time.Time` was scanned as `[]`.
+* pgxpool: `ShouldPingParams.IdleDuration` no longer includes the time taken to establish the connection. By default, new
+  connections that took more than 1 second to establish were pinged immediately.
+* pgxpool: wrap the ping error when `Pool.Acquire` gives up after its last attempt fails its ping, so callers can
+  inspect the cause (Lakshya Singh Panwar)
+* stdlib: on Go 1.27, scan through `pgtype.Map.SQLScanner` wrappers as if the wrapped destination had been passed
+  directly.
+
+## Documentation and Tests
+
+* Add regression tests for GHSA-xj8m-whmx-jxhc.
+* Correct function names in doc comments (Anish Pentyala)
+* README: add netproxy (shubolab) and goncordia (kirimatt) to the third-party libraries.
+* Revise the contributing guidelines: prefer an issue over a pull request, and remove the separate guidelines for AI
+  assisted contributions.
 
 # 5.13.0 (November 11, 2026)
 
