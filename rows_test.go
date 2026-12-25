@@ -81,6 +81,157 @@ func TestRowsValuesFieldCountMismatch(t *testing.T) {
 	}
 }
 
+// https://github.com/jackc/pgx/issues/1830
+func TestRowsFieldDescriptionsWithoutResultReader(t *testing.T) {
+	t.Parallel()
+
+	connectMock := func(t *testing.T, mode pgx.QueryExecMode, steps ...pgmock.Step) (*pgx.Conn, <-chan error) {
+		t.Helper()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		t.Cleanup(cancel)
+
+		client, server := net.Pipe()
+		t.Cleanup(func() {
+			client.Close()
+			server.Close()
+		})
+		deadline, _ := ctx.Deadline()
+		require.NoError(t, server.SetDeadline(deadline))
+
+		allSteps := []pgmock.Step{
+			pgmock.ExpectAnyMessage(&pgproto3.StartupMessage{}),
+			pgmock.SendMessage(&pgproto3.AuthenticationOk{}),
+			pgmock.SendMessage(&pgproto3.ParameterStatus{Name: "standard_conforming_strings", Value: "on"}),
+			pgmock.SendMessage(&pgproto3.ParameterStatus{Name: "client_encoding", Value: "UTF8"}),
+			pgmock.SendMessage(&pgproto3.ReadyForQuery{TxStatus: 'I'}),
+		}
+		allSteps = append(allSteps, steps...)
+		allSteps = append(allSteps, pgmock.ExpectMessage(&pgproto3.Terminate{}))
+
+		script := &pgmock.Script{Steps: allSteps}
+		serverDone := make(chan error, 1)
+		go func() {
+			serverDone <- script.Run(pgproto3.NewBackend(server, server))
+		}()
+
+		config, err := pgx.ParseConfig("host=localhost sslmode=disable")
+		require.NoError(t, err)
+		config.DialFunc = func(context.Context, string, string) (net.Conn, error) { return client, nil }
+		config.DefaultQueryExecMode = mode
+
+		conn, err := pgx.ConnectConfig(ctx, config)
+		require.NoError(t, err)
+		return conn, serverDone
+	}
+
+	t.Run("extended protocol prepare error", func(t *testing.T) {
+		t.Parallel()
+
+		conn, serverDone := connectMock(t, pgx.QueryExecModeCacheStatement,
+			pgmock.ExpectAnyMessage(&pgproto3.Parse{}),
+			pgmock.ExpectAnyMessage(&pgproto3.Describe{}),
+			pgmock.ExpectMessage(&pgproto3.Sync{}),
+			pgmock.SendMessage(&pgproto3.ErrorResponse{Severity: "ERROR", Code: "42601", Message: "syntax error"}),
+			pgmock.SendMessage(&pgproto3.ReadyForQuery{TxStatus: 'I'}),
+		)
+
+		rows, err := conn.Query(context.Background(), "select * from")
+		require.Error(t, err)
+		require.Nil(t, rows.FieldDescriptions())
+		require.False(t, rows.Next())
+		require.Equal(t, err, rows.Err())
+		rows.Close()
+
+		require.NoError(t, conn.Close(context.Background()))
+		require.NoError(t, <-serverDone)
+	})
+
+	t.Run("simple protocol error", func(t *testing.T) {
+		t.Parallel()
+
+		conn, serverDone := connectMock(t, pgx.QueryExecModeSimpleProtocol,
+			pgmock.ExpectAnyMessage(&pgproto3.Query{}),
+			pgmock.SendMessage(&pgproto3.ErrorResponse{Severity: "ERROR", Code: "42601", Message: "syntax error"}),
+			pgmock.SendMessage(&pgproto3.ReadyForQuery{TxStatus: 'I'}),
+		)
+
+		rows, err := conn.Query(context.Background(), "select * from")
+		require.Error(t, err)
+		require.Nil(t, rows.FieldDescriptions())
+		require.False(t, rows.Next())
+		require.Equal(t, err, rows.Err())
+		rows.Close()
+
+		require.NoError(t, conn.Close(context.Background()))
+		require.NoError(t, <-serverDone)
+	})
+
+	t.Run("simple protocol ready without result", func(t *testing.T) {
+		t.Parallel()
+
+		conn, serverDone := connectMock(t, pgx.QueryExecModeSimpleProtocol,
+			pgmock.ExpectAnyMessage(&pgproto3.Query{}),
+			pgmock.SendMessage(&pgproto3.ReadyForQuery{TxStatus: 'I'}),
+		)
+
+		rows, err := conn.Query(context.Background(), "select 1")
+		require.NoError(t, err)
+		require.Nil(t, rows.FieldDescriptions())
+		require.False(t, rows.Next())
+		require.NoError(t, rows.Err())
+		rows.Close()
+
+		require.NoError(t, conn.Close(context.Background()))
+		require.NoError(t, <-serverDone)
+	})
+
+	t.Run("closed tx", func(t *testing.T) {
+		t.Parallel()
+
+		conn, serverDone := connectMock(t, pgx.QueryExecModeSimpleProtocol,
+			pgmock.ExpectMessage(&pgproto3.Query{String: "begin"}),
+			pgmock.SendMessage(&pgproto3.CommandComplete{CommandTag: []byte("BEGIN")}),
+			pgmock.SendMessage(&pgproto3.ReadyForQuery{TxStatus: 'T'}),
+			pgmock.ExpectMessage(&pgproto3.Query{String: "rollback"}),
+			pgmock.SendMessage(&pgproto3.CommandComplete{CommandTag: []byte("ROLLBACK")}),
+			pgmock.SendMessage(&pgproto3.ReadyForQuery{TxStatus: 'I'}),
+		)
+
+		tx, err := conn.Begin(context.Background())
+		require.NoError(t, err)
+		require.NoError(t, tx.Rollback(context.Background()))
+
+		rows, err := tx.Query(context.Background(), "select 1")
+		require.ErrorIs(t, err, pgx.ErrTxClosed)
+		require.Nil(t, rows.FieldDescriptions())
+		require.False(t, rows.Next())
+		require.ErrorIs(t, rows.Err(), pgx.ErrTxClosed)
+		rows.Close()
+
+		require.NoError(t, conn.Close(context.Background()))
+		require.NoError(t, <-serverDone)
+	})
+
+	t.Run("empty batch", func(t *testing.T) {
+		t.Parallel()
+
+		conn, serverDone := connectMock(t, pgx.QueryExecModeSimpleProtocol)
+
+		br := conn.SendBatch(context.Background(), &pgx.Batch{})
+		rows, err := br.Query()
+		require.Error(t, err)
+		require.Nil(t, rows.FieldDescriptions())
+		require.False(t, rows.Next())
+		require.Equal(t, err, rows.Err())
+		rows.Close()
+		require.NoError(t, br.Close())
+
+		require.NoError(t, conn.Close(context.Background()))
+		require.NoError(t, <-serverDone)
+	})
+}
+
 type testRowScanner struct {
 	name string
 	age  int32
