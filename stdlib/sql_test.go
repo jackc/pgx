@@ -1167,9 +1167,13 @@ func TestRegisterConnConfig(t *testing.T) {
 	err = db.QueryRow("select 1").Scan(&n)
 	require.NoError(t, err)
 
-	l := logger.logs[len(logger.logs)-1]
-	assert.Equal(t, "Query", l.msg)
-	assert.Equal(t, "select 1", l.data["sql"])
+	l1 := logger.logs[len(logger.logs)-1]
+	assert.Equal(t, "RenderedQuery", l1.msg)
+	assert.Equal(t, "select 1", l1.data["sql"])
+
+	l2 := logger.logs[len(logger.logs)-2]
+	assert.Equal(t, "Query", l2.msg)
+	assert.Equal(t, "select 1", l2.data["sql"])
 }
 
 // https://github.com/jackc/pgx/issues/958

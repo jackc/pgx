@@ -26,6 +26,22 @@ type TraceQueryEndData struct {
 	Err        error
 }
 
+// RenderedQueryTracer traces Query, QueryRow, and Exec after QueryRewriter and query option processing.
+type RenderedQueryTracer interface {
+	TraceRenderedQueryStart(ctx context.Context, conn *Conn, data TraceRenderedQueryStartData) context.Context
+	TraceRenderedQueryEnd(ctx context.Context, conn *Conn, data TraceRenderedQueryEndData)
+}
+
+type TraceRenderedQueryStartData struct {
+	SQL  string
+	Args []any
+}
+
+type TraceRenderedQueryEndData struct {
+	CommandTag pgconn.CommandTag
+	Err        error
+}
+
 // BatchTracer traces SendBatch.
 type BatchTracer interface {
 	// TraceBatchStart is called at the beginning of SendBatch calls. The returned context is used for the
