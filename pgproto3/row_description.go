@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"slices"
 
 	"github.com/jackc/pgx/v5/internal/pgio"
 )
@@ -101,11 +102,22 @@ func (dst *RowDescription) Decode(src []byte) error {
 
 // Encode encodes src into dst. dst will include the 1 byte message type identifier and the 4 byte message length.
 func (src *RowDescription) Encode(dst []byte) ([]byte, error) {
-	dst, sp := beginMessage(dst, 'T')
-
 	if len(src.Fields) > math.MaxUint16 {
 		return nil, errors.New("too many fields")
 	}
+
+	if cap(dst)-len(dst) < 7+48*len(src.Fields) {
+		bodyLen := 4 + 2 + 19*len(src.Fields)
+		for i := range src.Fields {
+			bodyLen += len(src.Fields[i].Name)
+		}
+		if bodyLen > maxMessageBodyLen {
+			return nil, errors.New("message body too large")
+		}
+		dst = slices.Grow(dst, 1+bodyLen)
+	}
+
+	dst, sp := beginMessage(dst, 'T')
 	dst = pgio.AppendUint16(dst, uint16(len(src.Fields)))
 	for _, fd := range src.Fields {
 		dst = append(dst, fd.Name...)
