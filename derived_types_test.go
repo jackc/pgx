@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxtest"
 	"github.com/stretchr/testify/require"
@@ -223,5 +224,122 @@ func TestLoadTypesLoadsArrayDelimiter(t *testing.T) {
 		}
 
 		require.True(t, found)
+	})
+}
+
+// https://github.com/jackc/pgx/issues/2254
+func TestLoadTypesFoldsUnquotedNames(t *testing.T) {
+	pgxtest.RunWithQueryExecModes(context.Background(), t, defaultConnTestRunner, nil, func(ctx context.Context, t testing.TB, conn *pgx.Conn) {
+		_, err := conn.Exec(ctx, `drop type if exists loadtypes_folded`)
+		require.NoError(t, err)
+		_, err = conn.Exec(ctx, `create type LOADTYPES_FOLDED as enum ('a', 'b')`)
+		require.NoError(t, err)
+		defer conn.Exec(ctx, `drop type loadtypes_folded`)
+
+		types, err := conn.LoadTypes(ctx, []string{"LOADTYPES_FOLDED", "_LOADTYPES_FOLDED"})
+		require.NoError(t, err)
+		var names []string
+		for _, typ := range types {
+			names = append(names, typ.Name)
+		}
+		require.Equal(t, []string{
+			"public.loadtypes_folded", "loadtypes_folded",
+			"public._loadtypes_folded", "_loadtypes_folded",
+		}, names)
+
+		type folded string
+		var got []folded
+		err = conn.QueryRow(ctx, `select '{b,a}'::loadtypes_folded[]`).Scan(&got)
+		require.NoError(t, err)
+		require.Equal(t, []folded{"b", "a"}, got)
+
+		_, err = conn.LoadTypes(ctx, []string{"loadtypes_folded", "loadtypes_does_not_exist"})
+		var pgErr *pgconn.PgError
+		require.ErrorAs(t, err, &pgErr)
+		require.Equal(t, "42704", pgErr.Code)
+	})
+}
+
+func TestLoadTypesResolvesNamesLikeLoadType(t *testing.T) {
+	skipCockroachDB(t, "Server does not support composite types")
+
+	defaultConnTestRunner.RunTest(context.Background(), t, func(ctx context.Context, t testing.TB, conn *pgx.Conn) {
+		tx, err := conn.Begin(ctx)
+		require.NoError(t, err)
+		defer tx.Rollback(ctx)
+
+		_, err = conn.Exec(ctx, `
+create schema loadtypes_main;
+create schema loadtypes_other;
+set local search_path to loadtypes_main;
+create type color as enum ('lower');
+create type "Color" as enum ('mixed');
+create type "User" as enum ('reserved word');
+create type "a.b" as enum ('dot');
+create type "with ""quote" as enum ('quote');
+create table row_type(id int, name text);
+create type loadtypes_other.color as enum ('other lower');
+create type loadtypes_other."COLOR" as enum ('other upper');
+create type loadtypes_other.hidden as enum ('hidden');
+create type pg_temp.temporary as enum ('temporary');`)
+		require.NoError(t, err)
+
+		for _, tt := range []struct {
+			name string
+			want string // schema.name in the catalog without quotes, or empty if the type cannot be loaded
+		}{
+			{"color", "loadtypes_main.color"},
+			{"COLOR", "loadtypes_main.color"},
+			{"Color", "loadtypes_main.color"},
+			{`"Color"`, "loadtypes_main.Color"},
+			{`"User"`, "loadtypes_main.User"},
+			{`"a.b"`, "loadtypes_main.a.b"},
+			{`"with ""quote"`, `loadtypes_main.with "quote`},
+			{"row_type", "loadtypes_main.row_type"},
+			{"loadtypes_other.color", "loadtypes_other.color"},
+			{"LOADTYPES_OTHER.COLOR", "loadtypes_other.color"},
+			{`loadtypes_other."COLOR"`, "loadtypes_other.COLOR"},
+			{"loadtypes_other.hidden", "loadtypes_other.hidden"},
+			{"pg_temp.temporary", "pg_temp.temporary"},
+
+			{`"COLOR"`, ""},
+			{"hidden", ""},
+			{"User", ""},
+			{"a.b", ""},
+			{`"Color`, ""},
+			{"", ""},
+		} {
+			savepoint, err := tx.Begin(ctx)
+			require.NoError(t, err)
+			loadType, loadTypeErr := conn.LoadType(ctx, tt.name)
+			require.NoError(t, savepoint.Rollback(ctx))
+
+			savepoint, err = tx.Begin(ctx)
+			require.NoError(t, err)
+			types, err := conn.LoadTypes(ctx, []string{tt.name})
+			require.NoError(t, savepoint.Rollback(ctx))
+
+			if tt.want == "" {
+				require.Errorf(t, loadTypeErr, "%q", tt.name)
+				require.Errorf(t, err, "%q", tt.name)
+				continue
+			}
+			require.NoErrorf(t, loadTypeErr, "%q", tt.name)
+			require.NoErrorf(t, err, "%q", tt.name)
+
+			require.Lenf(t, types, 2, "%q", tt.name)
+			for _, typ := range types {
+				require.Equalf(t, loadType.OID, typ.OID, "%q", tt.name)
+			}
+
+			var got string
+			err = conn.QueryRow(ctx, `
+select case when n.oid = pg_my_temp_schema() then 'pg_temp' else n.nspname end || '.' || t.typname
+from pg_type t
+join pg_namespace n on n.oid = t.typnamespace
+where t.oid = $1`, loadType.OID).Scan(&got)
+			require.NoError(t, err)
+			require.Equalf(t, tt.want, got, "%q", tt.name)
+		}
 	})
 }

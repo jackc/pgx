@@ -18,6 +18,14 @@
   the same values.
 * pgxpool: `ShouldPingParams.IdleDuration` no longer includes the time taken to establish the connection. By default, new
   connections that took more than 1 second to establish were pinged immediately.
+* Fix `LoadTypes` resolving type names differently from `LoadType`. Both now treat names as SQL type names, so `COLOR`
+  loads the type created by `create type COLOR`. `LoadTypes` is also faster, especially when JIT is enabled. This may
+  affect existing applications:
+  * Names with upper case or special characters, and reserved words, must be double quoted. Use `"Color"` instead of
+    `Color` to load a type created by `create type "Color"`.
+  * Names of types outside the search path must include the schema. Previously, an unqualified name loaded the type from
+    every schema.
+  * A name that does not match a type is now an error. Previously, it was ignored.
 
 # 5.13.0 (November 11, 2026)
 
