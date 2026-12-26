@@ -1,3 +1,31 @@
+# 5.14.1 (December 26, 2026)
+
+This release fixes a security vulnerability in the non-default simple protocol. Affected applications should upgrade to
+v5.14.1; see Security Fixes below.
+
+## Security Fixes
+
+* **SQL injection in simple protocol queries through continued `E''` string literals**
+  ([GHSA-m6r9-8553-h4xj](https://github.com/jackc/pgx/security/advisories/GHSA-m6r9-8553-h4xj), medium severity).
+  PostgreSQL joins string literals that are separated only by whitespace that includes a newline, and the joined part
+  keeps the escape rules of the first. In pgx v5 before v5.14.1, the argument sanitizer for the non-default simple
+  protocol read the joined part of an `E''` escape string as a new standard string, so a `\'` in it ended the string for
+  the sanitizer but not for PostgreSQL. A placeholder such as `$1` later in that literal was then replaced with its
+  argument. An attacker-controlled string argument could close the literal and execute arbitrary SQL with the
+  application's database privileges. The sanitizer now continues an `E''` string as PostgreSQL does. It also returns an
+  error for a string, `[]byte` or `time.Time` argument whose placeholder directly follows an `E''` string and a newline,
+  because PostgreSQL would read that argument as part of the string. Extended-protocol modes are unaffected.
+  Reported by [qwertyou (@qw3rtyou)](https://github.com/qw3rtyou).
+
+## Bug Fixes
+
+* pgxpool: `NewWithConfig` now returns an error for a zero or negative `HealthCheckPeriod`. Previously the background
+  health check panicked and crashed the process.
+* `Rows.FieldDescriptions` now returns nil instead of panicking when the query failed before any result was read
+  (Esteve Castells)
+* Simple protocol: return an error and close the connection when the server or a proxy answers a query with only
+  `ReadyForQuery`. Previously `Query` returned empty rows and `Exec` an empty command tag, both without an error.
+
 # 5.14.0 (December 24, 2026)
 
 This release fixes three security vulnerabilities. Affected applications should upgrade to v5.14.0; see Security Fixes
