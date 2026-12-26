@@ -188,6 +188,82 @@ func TestNewQuery(t *testing.T) {
 			expected: sanitize.Query{Parts: []sanitize.Part{`select name e'a\', $1 ', `, 1}},
 		},
 		{
+			// PostgreSQL joins string literals separated only by whitespace that includes a newline, and the joined
+			// part keeps the E'' escape rules. The \' is an escaped quote, so the $1 after it is still inside the
+			// string and is not a placeholder.
+			// https://github.com/jackc/pgx/security/advisories/GHSA-m6r9-8553-h4xj
+			sql:      "select E'a'\n'b\\' $1 ', $1",
+			expected: sanitize.Query{Parts: []sanitize.Part{"select E'a'\n'b\\' $1 ', ", 1}},
+		},
+		{
+			sql:      "select e'a'\r'b\\' $1 ', $1",
+			expected: sanitize.Query{Parts: []sanitize.Part{"select e'a'\r'b\\' $1 ', ", 1}},
+		},
+		{
+			// Any space characters may surround the newline.
+			sql:      "select E'a' \t\f\v\r\n\n \t\f\v'b\\' $1 ', $1",
+			expected: sanitize.Query{Parts: []sanitize.Part{"select E'a' \t\f\v\r\n\n \t\f\v'b\\' $1 ', ", 1}},
+		},
+		{
+			// A -- comment counts as whitespace, and the newline that ends it is the required newline.
+			sql:      "select E'a' -- it's $1\n  -- more\n'b\\' $1 ', $1",
+			expected: sanitize.Query{Parts: []sanitize.Part{"select E'a' -- it's $1\n  -- more\n'b\\' $1 ', ", 1}},
+		},
+		{
+			// A string may be continued more than once.
+			sql:      "select E'a'\n'b'\n'c\\' $1 ', $1",
+			expected: sanitize.Query{Parts: []sanitize.Part{"select E'a'\n'b'\n'c\\' $1 ', ", 1}},
+		},
+		{
+			// A doubled quote in the joined part does not end the string.
+			sql:      "select E'a'\n'b'' $1 ', $1",
+			expected: sanitize.Query{Parts: []sanitize.Part{"select E'a'\n'b'' $1 ', ", 1}},
+		},
+		{
+			// Without a newline the second literal is a separate standard string. PostgreSQL rejects the query.
+			sql:      "select E'a' 'b\\' $1 ', $1",
+			expected: sanitize.Query{Parts: []sanitize.Part{"select E'a' 'b\\' ", 1, " ', $1"}},
+		},
+		{
+			// A block comment is not whitespace for this purpose, so this is not a continuation either.
+			sql:      "select E'a' /* c */\n'b\\' $1 ', $1",
+			expected: sanitize.Query{Parts: []sanitize.Part{"select E'a' /* c */\n'b\\' ", 1, " ', $1"}},
+		},
+		{
+			// The quote must come directly after the whitespace.
+			sql:      "select E'a'\n, 'b\\', $1",
+			expected: sanitize.Query{Parts: []sanitize.Part{"select E'a'\n, 'b\\', ", 1}},
+		},
+		{
+			// A quote inside a comment does not continue the string.
+			sql:      "select E'a' -- 'b\\' $1 '\n, $1",
+			expected: sanitize.Query{Parts: []sanitize.Part{"select E'a' -- 'b\\' $1 '\n, ", 1}},
+		},
+		{
+			// A standard string that is continued ends at the same quotes either way.
+			sql:      "select 'a'\n'b\\', $1",
+			expected: sanitize.Query{Parts: []sanitize.Part{"select 'a'\n'b\\', ", 1}},
+		},
+		{
+			// An argument written where PostgreSQL would accept a continuation of an E'' string would itself be read
+			// as part of that string. The placeholder is marked so that Sanitize can refuse such an argument.
+			sql:      "select E'a'\n$1",
+			expected: sanitize.Query{Parts: []sanitize.Part{"select E'a'\n", sanitize.EscapeStringContinuation(1)}},
+		},
+		{
+			sql:      "select E'a' -- c\n \t$12, $1",
+			expected: sanitize.Query{Parts: []sanitize.Part{"select E'a' -- c\n \t", sanitize.EscapeStringContinuation(12), ", ", 1}},
+		},
+		{
+			sql:      "select E'a'\n'b'\n$1",
+			expected: sanitize.Query{Parts: []sanitize.Part{"select E'a'\n'b'\n", sanitize.EscapeStringContinuation(1)}},
+		},
+		{
+			// Not a continuation: no newline, something other than whitespace in between, or a standard string.
+			sql:      "select E'a' $1, E'a'\n|| $2, E'a' /* c */\n$3, 'a'\n$4",
+			expected: sanitize.Query{Parts: []sanitize.Part{"select E'a' ", 1, ", E'a'\n|| ", 2, ", E'a' /* c */\n", 3, ", 'a'\n", 4}},
+		},
+		{
 			// Overflow-sized placeholder number must not wrap: it should be
 			// preserved as some value that Sanitize will reject with
 			// "insufficient arguments" rather than silently wrapping to a
@@ -302,6 +378,17 @@ func TestQuerySanitize(t *testing.T) {
 			args:     []any{float64(-1)},
 			expected: `select 1- -1 `,
 		},
+		{
+			// An argument that is not written as a quoted literal cannot continue an E'' string.
+			query:    sanitize.Query{Parts: []sanitize.Part{"select E'a'\n", sanitize.EscapeStringContinuation(1)}},
+			args:     []any{int64(42)},
+			expected: "select E'a'\n 42 ",
+		},
+		{
+			query:    sanitize.Query{Parts: []sanitize.Part{"select E'a'\n", sanitize.EscapeStringContinuation(1)}},
+			args:     []any{nil},
+			expected: "select E'a'\n null ",
+		},
 	}
 
 	for i, tt := range successfulTests {
@@ -341,6 +428,29 @@ func TestQuerySanitize(t *testing.T) {
 			// real argument; it must produce an error.
 			query:    sanitize.Query{Parts: []sanitize.Part{"select ", math.MaxInt32}},
 			args:     []any{int64(42)},
+			expected: `insufficient arguments`,
+		},
+		{
+			// PostgreSQL would read a quoted literal here as more of the E'' string, where a backslash in the
+			// argument could escape the closing quote.
+			// https://github.com/jackc/pgx/security/advisories/GHSA-m6r9-8553-h4xj
+			query:    sanitize.Query{Parts: []sanitize.Part{"select E'a'\n", sanitize.EscapeStringContinuation(1)}},
+			args:     []any{`\'; drop table canary; --`},
+			expected: `placeholder $1 would continue the preceding E'' string literal`,
+		},
+		{
+			query:    sanitize.Query{Parts: []sanitize.Part{"select E'a'\n", sanitize.EscapeStringContinuation(1)}},
+			args:     []any{[]byte{1, 2, 3}},
+			expected: `placeholder $1 would continue the preceding E'' string literal`,
+		},
+		{
+			query:    sanitize.Query{Parts: []sanitize.Part{"select ", 1, ", E'a'\n", sanitize.EscapeStringContinuation(2)}},
+			args:     []any{int64(1), time.Date(2020, time.March, 1, 0, 0, 0, 0, time.UTC)},
+			expected: `placeholder $2 would continue the preceding E'' string literal`,
+		},
+		{
+			query:    sanitize.Query{Parts: []sanitize.Part{"select E'a'\n", sanitize.EscapeStringContinuation(2)}},
+			args:     []any{"a"},
 			expected: `insufficient arguments`,
 		},
 	}

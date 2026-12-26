@@ -2522,6 +2522,120 @@ func TestConnQuerySanitizeSQLWithUnquotedIdentifierBeforeStringLiteral(t *testin
 	}
 }
 
+// PostgreSQL joins string literals that are separated only by whitespace that includes a newline, and the joined part
+// keeps the escape rules of the first. The simple protocol sanitizer has to do the same for an E” string. If it does
+// not, a \' in the joined part ends the string for the sanitizer but not for PostgreSQL, and a $1 later in the string
+// is replaced with an argument whose own quotes close it.
+//
+// https://github.com/jackc/pgx/security/advisories/GHSA-m6r9-8553-h4xj
+func TestConnQuerySanitizeSQLWithContinuedEscapeString(t *testing.T) {
+	t.Parallel()
+	skipCockroachDB(t, "CockroachDB auto commits DDL by default")
+
+	conn := mustConnectString(t, os.Getenv("PGX_TEST_DATABASE"))
+	defer closeConn(t, conn)
+
+	ctx := t.Context()
+
+	const attackValue = `; drop table canary; --`
+
+	tests := []struct {
+		name    string
+		sql     string
+		literal string
+	}{
+		{
+			name:    "across a line feed",
+			sql:     "select E'a'\n'b\\' $1 ', $1",
+			literal: `ab' $1 `,
+		},
+		{
+			name:    "across a carriage return",
+			sql:     "select E'a'\r'b\\' $1 ', $1",
+			literal: `ab' $1 `,
+		},
+		{
+			name:    "across spaces and blank lines",
+			sql:     "select E'a' \t\f\r\n\n \t\f'b\\' $1 ', $1",
+			literal: `ab' $1 `,
+		},
+		{
+			name:    "across comments",
+			sql:     "select E'a' -- it's $1\n  -- more\n'b\\' $1 ', $1",
+			literal: `ab' $1 `,
+		},
+		{
+			name:    "more than once",
+			sql:     "select E'a'\n'b'\n'c\\' $1 ', $1",
+			literal: `abc' $1 `,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tx, err := conn.Begin(ctx)
+			require.NoError(t, err)
+			defer tx.Rollback(ctx)
+
+			_, err = tx.Exec(ctx, `create table canary(id text primary key)`)
+			require.NoError(t, err)
+
+			var literal, arg string
+			err = tx.QueryRow(ctx, tt.sql, pgx.QueryExecModeSimpleProtocol, attackValue).Scan(&literal, &arg)
+			require.NoError(t, err)
+			require.Equal(t, tt.literal, literal)
+			require.Equal(t, attackValue, arg)
+
+			_, err = tx.Exec(ctx, `select * from canary`)
+			require.NoError(t, err)
+		})
+	}
+}
+
+// An argument written after an E” string and a newline is itself read by PostgreSQL as a continuation of that string,
+// so a backslash in the argument would escape its closing quote. Such a query is not valid outside of the simple
+// protocol, and the sanitizer refuses the argument.
+//
+// https://github.com/jackc/pgx/security/advisories/GHSA-m6r9-8553-h4xj
+func TestConnQuerySanitizeSQLRejectsArgumentContinuingEscapeString(t *testing.T) {
+	t.Parallel()
+	skipCockroachDB(t, "CockroachDB auto commits DDL by default")
+
+	conn := mustConnectString(t, os.Getenv("PGX_TEST_DATABASE"))
+	defer closeConn(t, conn)
+
+	ctx := t.Context()
+
+	const attackValue = `\'; drop table canary; --`
+
+	tests := []struct {
+		name string
+		sql  string
+	}{
+		{name: "after a line feed", sql: "select E'a'\n$1"},
+		{name: "after a comment", sql: "select E'a' -- c\n  $1"},
+		{name: "after a continued string", sql: "select E'a'\n'b'\n$1"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tx, err := conn.Begin(ctx)
+			require.NoError(t, err)
+			defer tx.Rollback(ctx)
+
+			_, err = tx.Exec(ctx, `create table canary(id text primary key)`)
+			require.NoError(t, err)
+
+			var s string
+			err = tx.QueryRow(ctx, tt.sql, pgx.QueryExecModeSimpleProtocol, attackValue).Scan(&s)
+			require.ErrorContains(t, err, "would continue the preceding E'' string literal")
+
+			_, err = tx.Exec(ctx, `select * from canary`)
+			require.NoError(t, err)
+		})
+	}
+}
+
 type byteCounterConn struct {
 	conn         net.Conn
 	bytesRead    int

@@ -86,6 +86,18 @@ func FuzzNewQuery(f *testing.F) {
 	f.Add("$1abc$")       // $1 is placeholder, abc$ is raw
 	f.Add("$日本$body$日本$") // non-ASCII tag
 
+	// String literals continued across a newline, and placeholders where a continuation could be.
+	f.Add("select E'a'\n'b\\' $1 ', $1")
+	f.Add("select E'a' -- c\n\t'b\\' $1 ', $1")
+	f.Add("select E'a'\r\n\v\f'b'\n'c\\' $1 ', $1")
+	f.Add("select E'a'\n$1")
+	f.Add("select E'a' -- c\n$1")
+	f.Add("E'a'\n")
+	f.Add("E'a'\n-- unterminated comment")
+	f.Add("E'a'\n-")
+	f.Add("E'a'\n$")
+	f.Add("E'a'\n'")
+
 	// Large placeholder numbers that would overflow naive int accumulation.
 	f.Add("$92233720368547758070")
 	f.Add("$999999999999999999999999999999999999999")
@@ -99,7 +111,14 @@ func FuzzNewQuery(f *testing.F) {
 		// Count the number of placeholder args the query expects.
 		maxArg := 0
 		for _, part := range query.Parts {
-			if n, ok := part.(int); ok && n > maxArg {
+			n := 0
+			switch part := part.(type) {
+			case int:
+				n = part
+			case sanitize.EscapeStringContinuation:
+				n = int(part)
+			}
+			if n > maxArg {
 				maxArg = n
 			}
 		}
