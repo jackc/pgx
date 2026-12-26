@@ -622,11 +622,30 @@ func (c *Conn) execSimpleProtocol(ctx context.Context, sql string, arguments []a
 	}
 
 	mrr := c.pgConn.Exec(ctx, sql)
+	if !mrr.NextResult() {
+		return pgconn.CommandTag{}, c.closeWithoutResult(mrr)
+	}
+	commandTag, _ = mrr.ResultReader().Close()
 	for mrr.NextResult() {
 		commandTag, _ = mrr.ResultReader().Close()
 	}
 	err = mrr.Close()
 	return commandTag, err
+}
+
+// closeWithoutResult closes the mrr of a simple protocol query for which NextResult never returned true. It always
+// returns an error.
+//
+// The server must send a result, an EmptyQueryResponse for an empty query, or an error before ReadyForQuery. If it sends
+// none of them, the query must not appear to have succeeded. In addition, the ReadyForQuery may have been left over from
+// an earlier query, in which case the next query would read the results of this one, so the connection is closed.
+func (c *Conn) closeWithoutResult(mrr *pgconn.MultiResultReader) error {
+	if err := mrr.Close(); err != nil {
+		return err
+	}
+
+	c.die()
+	return errors.New("server did not return a result for the query")
 }
 
 func (c *Conn) execParams(ctx context.Context, sd *pgconn.StatementDescription, arguments []any) (pgconn.CommandTag, error) {
@@ -920,7 +939,7 @@ optionLoop:
 			rows.resultReader = mrr.ResultReader()
 			rows.multiResultReader = mrr
 		} else {
-			err = mrr.Close()
+			err = c.closeWithoutResult(mrr)
 			rows.fatal(err)
 			return rows, err
 		}

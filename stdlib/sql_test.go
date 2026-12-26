@@ -8,11 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net"
 	"os"
 	"reflect"
 	"regexp"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,7 +22,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/internal/pgmock"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgproto3"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jackc/pgx/v5/stdlib"
@@ -1563,4 +1567,103 @@ func TestRowsColumnTypeLength(t *testing.T) {
 
 		}
 	})
+}
+
+// https://github.com/jackc/pgx/issues/1830
+func TestQuerySimpleProtocolReadyWithoutResult(t *testing.T) {
+	t.Parallel()
+
+	openMockDB := func(t *testing.T, steps ...pgmock.Step) (*sql.DB, <-chan error) {
+		t.Helper()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		t.Cleanup(cancel)
+
+		client, server := net.Pipe()
+		t.Cleanup(func() {
+			client.Close()
+			server.Close()
+		})
+		deadline, _ := ctx.Deadline()
+		require.NoError(t, server.SetDeadline(deadline))
+
+		allSteps := []pgmock.Step{
+			pgmock.ExpectAnyMessage(&pgproto3.StartupMessage{}),
+			pgmock.SendMessage(&pgproto3.AuthenticationOk{}),
+			pgmock.SendMessage(&pgproto3.ParameterStatus{Name: "standard_conforming_strings", Value: "on"}),
+			pgmock.SendMessage(&pgproto3.ParameterStatus{Name: "client_encoding", Value: "UTF8"}),
+			pgmock.SendMessage(&pgproto3.ReadyForQuery{TxStatus: 'I'}),
+		}
+		allSteps = append(allSteps, steps...)
+
+		script := &pgmock.Script{Steps: allSteps}
+		serverDone := make(chan error, 1)
+		go func() {
+			serverDone <- script.Run(pgproto3.NewBackend(server, server))
+		}()
+
+		config, err := pgx.ParseConfig("host=localhost sslmode=disable")
+		require.NoError(t, err)
+		var dialed atomic.Bool
+		config.DialFunc = func(context.Context, string, string) (net.Conn, error) {
+			if dialed.Swap(true) {
+				return nil, errors.New("dialed again")
+			}
+			return client, nil
+		}
+		config.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
+
+		db := stdlib.OpenDB(*config)
+		db.SetMaxOpenConns(1)
+		return db, serverDone
+	}
+
+	for _, tt := range []struct {
+		name  string
+		query func(db *sql.DB) error
+	}{
+		{
+			name: "QueryRow",
+			query: func(db *sql.DB) error {
+				var n int
+				return db.QueryRowContext(context.Background(), "select 1").Scan(&n)
+			},
+		},
+		{
+			name: "Query",
+			query: func(db *sql.DB) error {
+				rows, err := db.QueryContext(context.Background(), "select 1")
+				if err != nil {
+					return err
+				}
+				return rows.Close()
+			},
+		},
+		{
+			name: "Exec",
+			query: func(db *sql.DB) error {
+				_, err := db.ExecContext(context.Background(), "select 1")
+				return err
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			db, serverDone := openMockDB(t,
+				pgmock.ExpectAnyMessage(&pgproto3.Query{}),
+				pgmock.SendMessage(&pgproto3.ReadyForQuery{TxStatus: 'I'}),
+			)
+
+			err := tt.query(db)
+			require.EqualError(t, err, "server did not return a result for the query")
+			require.NoError(t, <-serverDone)
+
+			// The connection must not be reused.
+			err = tt.query(db)
+			require.ErrorContains(t, err, "dialed again")
+
+			require.NoError(t, db.Close())
+		})
+	}
 }

@@ -167,6 +167,9 @@ type baseRows struct {
 }
 
 func (rows *baseRows) FieldDescriptions() []pgconn.FieldDescription {
+	if rows.resultReader == nil {
+		return nil
+	}
 	return rows.resultReader.FieldDescriptions()
 }
 
