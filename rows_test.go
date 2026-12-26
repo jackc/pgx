@@ -167,25 +167,6 @@ func TestRowsFieldDescriptionsWithoutResultReader(t *testing.T) {
 		require.NoError(t, <-serverDone)
 	})
 
-	t.Run("simple protocol ready without result", func(t *testing.T) {
-		t.Parallel()
-
-		conn, serverDone := connectMock(t, pgx.QueryExecModeSimpleProtocol,
-			pgmock.ExpectAnyMessage(&pgproto3.Query{}),
-			pgmock.SendMessage(&pgproto3.ReadyForQuery{TxStatus: 'I'}),
-		)
-
-		rows, err := conn.Query(context.Background(), "select 1")
-		require.NoError(t, err)
-		require.Nil(t, rows.FieldDescriptions())
-		require.False(t, rows.Next())
-		require.NoError(t, rows.Err())
-		rows.Close()
-
-		require.NoError(t, conn.Close(context.Background()))
-		require.NoError(t, <-serverDone)
-	})
-
 	t.Run("closed tx", func(t *testing.T) {
 		t.Parallel()
 

@@ -16,7 +16,9 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/internal/pgmock"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgproto3"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxtest"
 	"github.com/stretchr/testify/assert"
@@ -2277,6 +2279,94 @@ func TestQueryWithEmptyQuery(t *testing.T) {
 			require.NoError(t, rows.Err())
 		}
 	})
+}
+
+// https://github.com/jackc/pgx/issues/1830
+func TestQuerySimpleProtocolNoResult(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name  string
+		query func(ctx context.Context, t *testing.T, conn *pgx.Conn) error
+	}{
+		{
+			name: "Query",
+			query: func(ctx context.Context, t *testing.T, conn *pgx.Conn) error {
+				rows, err := conn.Query(ctx, "select 1")
+				require.Nil(t, rows.FieldDescriptions())
+				require.False(t, rows.Next())
+				require.Equal(t, err, rows.Err())
+				return err
+			},
+		},
+		{
+			name: "QueryRow",
+			query: func(ctx context.Context, t *testing.T, conn *pgx.Conn) error {
+				var n int
+				return conn.QueryRow(ctx, "select 1").Scan(&n)
+			},
+		},
+		{
+			name: "Exec",
+			query: func(ctx context.Context, t *testing.T, conn *pgx.Conn) error {
+				_, err := conn.Exec(ctx, "select 1")
+				return err
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			client, server := net.Pipe()
+			defer client.Close()
+
+			script := &pgmock.Script{Steps: []pgmock.Step{
+				pgmock.ExpectAnyMessage(&pgproto3.StartupMessage{}),
+				pgmock.SendMessage(&pgproto3.AuthenticationOk{}),
+				pgmock.SendMessage(&pgproto3.ParameterStatus{Name: "standard_conforming_strings", Value: "on"}),
+				pgmock.SendMessage(&pgproto3.ParameterStatus{Name: "client_encoding", Value: "UTF8"}),
+				pgmock.SendMessage(&pgproto3.ReadyForQuery{TxStatus: 'I'}),
+				pgmock.ExpectMessage(&pgproto3.Query{String: ""}),
+				pgmock.SendMessage(&pgproto3.EmptyQueryResponse{}),
+				pgmock.SendMessage(&pgproto3.ReadyForQuery{TxStatus: 'I'}),
+				pgmock.ExpectMessage(&pgproto3.Query{String: ""}),
+				pgmock.SendMessage(&pgproto3.EmptyQueryResponse{}),
+				pgmock.SendMessage(&pgproto3.ReadyForQuery{TxStatus: 'I'}),
+				pgmock.ExpectMessage(&pgproto3.Query{String: "select 1"}),
+				pgmock.SendMessage(&pgproto3.ReadyForQuery{TxStatus: 'I'}),
+			}}
+			serverDone := make(chan error, 1)
+			go func() {
+				defer server.Close() // Unblock the client if the script fails.
+				serverDone <- script.Run(pgproto3.NewBackend(server, server))
+			}()
+
+			config, err := pgx.ParseConfig("host=localhost sslmode=disable")
+			require.NoError(t, err)
+			config.DialFunc = func(context.Context, string, string) (net.Conn, error) { return client, nil }
+			config.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
+			conn, err := pgx.ConnectConfig(ctx, config)
+			require.NoError(t, err)
+			defer conn.Close(ctx)
+
+			// An empty query is not an error. The server reports it with EmptyQueryResponse.
+			rows, err := conn.Query(ctx, "")
+			require.NoError(t, err)
+			require.False(t, rows.Next())
+			require.NoError(t, rows.Err())
+			_, err = conn.Exec(ctx, "")
+			require.NoError(t, err)
+			require.False(t, conn.IsClosed())
+
+			err = tt.query(ctx, t, conn)
+			require.EqualError(t, err, "server did not return a result for the query")
+			require.True(t, conn.IsClosed())
+			require.NoError(t, <-serverDone)
+		})
+	}
 }
 
 // https://github.com/jackc/pgx/issues/2456
