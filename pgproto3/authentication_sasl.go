@@ -35,10 +35,17 @@ func (dst *AuthenticationSASL) Decode(src []byte) error {
 
 	dst.AuthMechanisms = dst.AuthMechanisms[:0]
 	authMechanisms := src[4:]
-	for len(authMechanisms) > 1 {
+	for {
 		idx := bytes.IndexByte(authMechanisms, 0)
 		if idx == -1 {
 			return &invalidMessageFormatErr{messageType: "AuthenticationSASL", details: "unterminated string"}
+		}
+		if idx == 0 {
+			// An empty string terminates the list; nothing may follow it.
+			if len(authMechanisms) != 1 {
+				return &invalidMessageFormatErr{messageType: "AuthenticationSASL", details: "trailing data after terminator"}
+			}
+			break
 		}
 		dst.AuthMechanisms = append(dst.AuthMechanisms, string(authMechanisms[:idx]))
 		authMechanisms = authMechanisms[idx+1:]
