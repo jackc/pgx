@@ -165,7 +165,18 @@ func (p *encodePlanArrayCodecText) Encode(value any, buf []byte) (newBuf []byte,
 		if elemBuf == nil {
 			buf = append(buf, `NULL`...)
 		} else {
-			buf = append(buf, quoteArrayElementIfNeeded(string(elemBuf), delimiter)...)
+			// Neither call retains elem, so the conversion does not need to copy.
+			if elem := string(elemBuf); arrayElementNeedsQuotes(elem, delimiter) {
+				buf = appendQuotedArrayElement(buf, elem)
+			} else {
+				buf = append(buf, elem...)
+			}
+		}
+
+		// Keep the scratch buffer if it grew so elements longer than its capacity do not allocate every time. Encode
+		// appends to the buffer it is given and elemBuf has already been copied into buf.
+		if cap(elemBuf) > cap(inElemBuf) {
+			inElemBuf = elemBuf[:0]
 		}
 
 		for _, dec := range dimElemCounts {
