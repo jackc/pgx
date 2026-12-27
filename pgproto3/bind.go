@@ -66,6 +66,12 @@ func (dst *Bind) Decode(src []byte) error {
 	parameterCount := int(binary.BigEndian.Uint16(src[rp:]))
 	rp += 2
 
+	// The protocol allows one format code for all parameters, one per
+	// parameter, or none (all text).
+	if parameterFormatCodeCount > 1 && parameterFormatCodeCount != parameterCount {
+		return &invalidMessageFormatErr{messageType: "Bind"}
+	}
+
 	if parameterCount > 0 {
 		dst.Parameters = make([][]byte, parameterCount)
 
@@ -163,6 +169,10 @@ func (src Bind) MarshalJSON() ([]byte, error) {
 		if len(src.ParameterFormatCodes) == 1 {
 			textFormat = src.ParameterFormatCodes[0] == 0
 		} else if len(src.ParameterFormatCodes) > 1 {
+			if i >= len(src.ParameterFormatCodes) {
+				return nil, fmt.Errorf("parameter format code count (%d) does not match parameter count (%d)",
+					len(src.ParameterFormatCodes), len(src.Parameters))
+			}
 			textFormat = src.ParameterFormatCodes[i] == 0
 		}
 
