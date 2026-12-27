@@ -1841,6 +1841,13 @@ func (mrr *MultiResultReader) failReceive(err error) {
 }
 
 func (mrr *MultiResultReader) receiveMessage() (pgproto3.BackendMessage, error) {
+	if mrr.closed {
+		if mrr.err != nil {
+			return nil, mrr.err
+		}
+		return nil, io.EOF
+	}
+
 	msg, err := mrr.pgConn.receiveMessage()
 	if err != nil {
 		mrr.failReceive(err)
@@ -2159,9 +2166,9 @@ func (rr *ResultReader) receiveMessage() (msg pgproto3.BackendMessage, err error
 	if err != nil {
 		err = normalizeTimeoutError(rr.ctx, err)
 		rr.concludeCommand(CommandTag{}, err)
-		rr.pgConn.contextWatcher.Unwatch()
 		rr.closed = true
 		if rr.multiResultReader == nil {
+			rr.pgConn.contextWatcher.Unwatch()
 			rr.pgConn.asyncClose()
 		}
 
@@ -2182,6 +2189,27 @@ func (rr *ResultReader) receiveMessage() (msg pgproto3.BackendMessage, err error
 			rr.pipeline.state.HandleError(pgErr)
 		}
 		rr.concludeCommand(CommandTag{}, pgErr)
+	case *pgproto3.ReadyForQuery:
+		if rr.commandConcluded {
+			// Close expects ReadyForQuery after the command has concluded.
+			return msg, nil
+		}
+
+		if rr.pipeline != nil {
+			err = rr.pipeline.handleUnexpectedMessage("ResultReader", msg)
+		} else {
+			err = errors.New("unexpected ReadyForQuery")
+			// A MultiResultReader has already stopped watching the context and unlocked the connection.
+			if rr.multiResultReader == nil {
+				rr.pgConn.contextWatcher.Unwatch()
+			} else if rr.multiResultReader.err == nil {
+				rr.multiResultReader.err = err
+			}
+			rr.pgConn.asyncClose()
+		}
+		rr.concludeCommand(CommandTag{}, err)
+		rr.closed = true
+		return nil, rr.err
 	}
 
 	return msg, nil
@@ -2963,14 +2991,7 @@ func (p *Pipeline) Flush() error {
 			err = &pgconnError{msg: "pipeline flush failed after earlier requests were sent", err: err, safeToRetry: false}
 		}
 
-		p.conn.asyncClose()
-
-		p.state.Init()
-		p.conn.contextWatcher.Unwatch()
-		p.conn.unlock()
-		p.closed = true
-		p.err = err
-		return err
+		return p.fail(err)
 	}
 
 	p.state.RegisterSendingToServer()
@@ -3347,8 +3368,20 @@ func (p *Pipeline) receiveMessage() (pgproto3.BackendMessage, error) {
 }
 
 func (p *Pipeline) handleUnexpectedMessage(errStr string, msg pgproto3.BackendMessage) error {
-	p.err = fmt.Errorf("pipeline: %s: received unexpected message type %T", errStr, msg)
+	return p.fail(fmt.Errorf("pipeline: %s: received unexpected message type %T", errStr, msg))
+}
+
+func (p *Pipeline) fail(err error) error {
+	p.err = err
 	p.conn.asyncClose()
+
+	// Close owns cleanup if it encountered the error while draining unread results.
+	if !p.closed {
+		p.closed = true
+		p.state.Init()
+		p.conn.contextWatcher.Unwatch()
+		p.conn.unlock()
+	}
 	return p.err
 }
 
@@ -3358,17 +3391,11 @@ func (p *Pipeline) Close() error {
 		return p.err
 	}
 
-	p.closed = true
-
 	if p.state.PendingSync() {
-		p.conn.asyncClose()
-		p.err = errors.New("pipeline has unsynced requests")
-		p.state.Init()
-		p.conn.contextWatcher.Unwatch()
-		p.conn.unlock()
-
-		return p.err
+		return p.fail(errors.New("pipeline has unsynced requests"))
 	}
+
+	p.closed = true
 
 	for p.state.ExpectedReadyForQuery() > 0 {
 		results, err := p.getResults()
