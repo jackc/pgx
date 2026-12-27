@@ -1,6 +1,7 @@
 package pgproto3_test
 
 import (
+	"bytes"
 	"io"
 	"testing"
 
@@ -153,4 +154,23 @@ func TestBackendReceiveExceededMaxBodyLen(t *testing.T) {
 	assert.Nil(t, msg)
 	var invalidBodyLenErr *pgproto3.ExceededMaxBodyLenErr
 	assert.ErrorAs(t, err, &invalidBodyLenErr)
+}
+
+func TestBackendReceiveUnknownMessageTypeDoesNotWedge(t *testing.T) {
+	t.Parallel()
+
+	// Unknown message type '?' with a zero-byte body, followed by a valid Sync.
+	stream := []byte{
+		'?', 0, 0, 0, 4,
+		'S', 0, 0, 0, 4,
+	}
+	backend := pgproto3.NewBackend(bytes.NewReader(stream), nil)
+
+	_, err := backend.Receive()
+	require.Error(t, err)
+
+	msg, err := backend.Receive()
+	require.NoError(t, err, "the next message after an unknown type must be read")
+	_, ok := msg.(*pgproto3.Sync)
+	require.True(t, ok, "expected Sync, got %T", msg)
 }

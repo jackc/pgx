@@ -188,6 +188,13 @@ func (b *Backend) Receive() (FrontendMessage, error) {
 		b.partialMsg = true
 	}
 
+	msgBody, err := b.cr.Next(b.bodyLen)
+	if err != nil {
+		return nil, translateEOFtoErrUnexpectedEOF(err)
+	}
+
+	b.partialMsg = false
+
 	var msg FrontendMessage
 	switch b.msgType {
 	case 'B':
@@ -235,13 +242,6 @@ func (b *Backend) Receive() (FrontendMessage, error) {
 	default:
 		return nil, fmt.Errorf("unknown message type: %c", b.msgType)
 	}
-
-	msgBody, err := b.cr.Next(b.bodyLen)
-	if err != nil {
-		return nil, translateEOFtoErrUnexpectedEOF(err)
-	}
-
-	b.partialMsg = false
 
 	err = msg.Decode(msgBody)
 	if err != nil {
