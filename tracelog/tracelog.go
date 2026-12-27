@@ -237,10 +237,21 @@ type traceQueryData struct {
 }
 
 func (tl *TraceLog) TraceQueryStart(ctx context.Context, conn *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	filtered := make([]any, 0, len(data.Args))
+
+	for i := 0; i < len(data.Args); i++ {
+		switch data.Args[i].(type) {
+		case pgx.QueryResultFormats, pgx.QueryResultFormatsByOID, pgx.QueryExecMode:
+			continue
+		default:
+			filtered = append(filtered, data.Args[i])
+		}
+	}
+
 	return context.WithValue(ctx, tracelogQueryCtxKey, &traceQueryData{
 		startTime: time.Now(),
 		sql:       data.SQL,
-		args:      data.Args,
+		args:      filtered,
 	})
 }
 
