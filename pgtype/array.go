@@ -271,19 +271,13 @@ func arrayParseValue(src string, buf *bytes.Buffer, delimiter byte) (string, boo
 		return arrayParseQuotedValue(rest[1:], buf)
 	}
 
-	// The delimiter is compared as a code point, so a value >= 0x80 matches its two byte UTF-8 encoding. An ASCII
-	// delimiter cannot occur inside a multibyte UTF-8 sequence, so both searches are byte based.
-	end := strings.IndexByte(rest, '}')
-	if delimiter < 0x80 {
-		if i := strings.IndexByte(rest, delimiter); i >= 0 && (end < 0 || i < end) {
-			end = i
+	// A single forward scan keeps parsing linear in the size of the array. The delimiter is compared as a code point,
+	// so a value >= 0x80 matches its two byte UTF-8 encoding.
+	for i, r := range rest {
+		if r == rune(delimiter) || r == '}' {
+			buf.Next(i)
+			return rest[:i], false, nil
 		}
-	} else if i := strings.Index(rest, string(rune(delimiter))); i >= 0 && (end < 0 || i < end) {
-		end = i
-	}
-	if end >= 0 {
-		buf.Next(end)
-		return rest[:end], false, nil
 	}
 
 	return "", false, io.EOF

@@ -16,6 +16,7 @@ var arrayTextBenchCases = []struct {
 }{
 	{"int4/10", pgtype.Int4ArrayOID, benchInts(10), func() any { return new([]int32) }},
 	{"int4/1000", pgtype.Int4ArrayOID, benchInts(1000), func() any { return new([]int32) }},
+	{"int4/100000", pgtype.Int4ArrayOID, benchInts(100000), func() any { return new([]int32) }},
 	{"text_short/100", pgtype.TextArrayOID, benchStrings(100, "value"), func() any { return new([]string) }},
 	{"text_uuid/100", pgtype.TextArrayOID, benchStrings(100, "550e8400-e29b-41d4-a716-446655440000"), func() any { return new([]string) }},
 	{"text_quoted/100", pgtype.TextArrayOID, benchStrings(100, "hello world, this is quoted"), func() any { return new([]string) }},
