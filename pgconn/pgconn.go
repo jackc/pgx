@@ -1248,6 +1248,7 @@ func (pgConn *PgConn) Deallocate(ctx context.Context, name string) error {
 		return normalizeTimeoutError(ctx, err)
 	}
 
+	var pgErr error
 	for {
 		msg, err := pgConn.receiveMessage()
 		if err != nil {
@@ -1257,9 +1258,9 @@ func (pgConn *PgConn) Deallocate(ctx context.Context, name string) error {
 
 		switch msg := msg.(type) {
 		case *pgproto3.ErrorResponse:
-			return ErrorResponseToPgError(msg)
+			pgErr = ErrorResponseToPgError(msg)
 		case *pgproto3.ReadyForQuery:
-			return nil
+			return pgErr
 		}
 	}
 }

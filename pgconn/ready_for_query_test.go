@@ -203,3 +203,88 @@ func TestReadyForQueryBeforeCommandComplete(t *testing.T) {
 		require.Equal(t, [][][]byte{row.Values}, result.Rows)
 	})
 }
+
+func TestDeallocateReadyForQuery(t *testing.T) {
+	connect2TestEnv(t)
+
+	errResponse := &pgproto3.ErrorResponse{Severity: "ERROR", Code: "XX000", Message: "deallocate failed"}
+	for _, tc := range []struct {
+		name         string
+		response     pgproto3.BackendMessage
+		closeOnError bool
+	}{
+		{name: "ErrorResponse", response: errResponse},
+		{name: "CloseComplete", response: &pgproto3.CloseComplete{}},
+		{name: "OnPgError closes connection", response: errResponse, closeOnError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			steps := []pgmock.Step{
+				pgmock.ExpectAnyMessage(&pgproto3.StartupMessage{}),
+				pgmock.SendMessage(&pgproto3.AuthenticationOk{}),
+				pgmock.SendMessage(&pgproto3.ReadyForQuery{TxStatus: 'I'}),
+				pgmock.ExpectMessage(&pgproto3.Close{ObjectType: 'S', Name: "stmt"}),
+				pgmock.ExpectMessage(&pgproto3.Sync{}),
+				pgmock.SendMessage(tc.response),
+			}
+			if !tc.closeOnError {
+				steps = append(steps,
+					pgmock.SendMessage(&pgproto3.ReadyForQuery{TxStatus: 'I'}),
+					pgmock.ExpectAnyMessage(&pgproto3.Parse{}),
+					pgmock.ExpectAnyMessage(&pgproto3.Bind{}),
+					pgmock.ExpectAnyMessage(&pgproto3.Describe{}),
+					pgmock.ExpectAnyMessage(&pgproto3.Execute{}),
+					pgmock.ExpectMessage(&pgproto3.Sync{}),
+					pgmock.SendMessage(&pgproto3.ParseComplete{}),
+					pgmock.SendMessage(&pgproto3.BindComplete{}),
+					pgmock.SendMessage(&pgproto3.RowDescription{Fields: []pgproto3.FieldDescription{
+						{Name: []byte("n"), DataTypeOID: 23, DataTypeSize: 4, TypeModifier: -1},
+					}}),
+					pgmock.SendMessage(&pgproto3.DataRow{Values: [][]byte{[]byte("1")}}),
+					pgmock.SendMessage(&pgproto3.CommandComplete{CommandTag: []byte("SELECT 1")}),
+					pgmock.SendMessage(&pgproto3.ReadyForQuery{TxStatus: 'I'}),
+					pgmock.WaitForClose(),
+				)
+			}
+			server := connect2Fixture(t, pgmock.ConnectionScript{Run: func(c net.Conn) error {
+				return (&pgmock.Script{Steps: steps}).Run(pgproto3.NewBackend(c, c))
+			}})
+			config, err := ParseConfig("host=127.0.0.1 user=test sslmode=disable")
+			require.NoError(t, err)
+			config.DialFunc = server.Dial
+			if tc.closeOnError {
+				config.OnPgError = func(*PgConn, *PgError) bool { return false }
+			}
+			ctx := connect2Context(t)
+			conn, err := ConnectConfig(ctx, config)
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				conn.Close(ctx)
+				select {
+				case <-conn.CleanupDone():
+				case <-ctx.Done():
+					t.Fatal("connection cleanup timed out")
+				}
+			})
+
+			err = conn.Deallocate(ctx, "stmt")
+			if tc.response == errResponse {
+				require.Equal(t, &PgError{Severity: "ERROR", Code: "XX000", Message: "deallocate failed"}, err)
+			} else {
+				require.NoError(t, err)
+			}
+			if tc.closeOnError {
+				require.True(t, conn.IsClosed())
+				return
+			}
+			require.False(t, conn.IsClosed())
+			require.False(t, conn.IsBusy())
+
+			result := conn.ExecParams(ctx, "SELECT 1", nil, nil, nil, nil).Read()
+			require.NoErrorf(t, result.Err, "ExecParams after Deallocate (closed=%t)", conn.IsClosed())
+			require.Equal(t, [][][]byte{{[]byte("1")}}, result.Rows)
+			require.Equal(t, "SELECT 1", result.CommandTag.String())
+			require.False(t, conn.IsClosed())
+			require.False(t, conn.IsBusy())
+		})
+	}
+}
