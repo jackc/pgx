@@ -50,6 +50,31 @@ mise run dev
 ./test.sh all
 ```
 
+### Docker (minimal)
+
+If you prefer not to install PostgreSQL locally, you can run a minimal PostgreSQL instance in Docker and point
+`PGX_TEST_DATABASE` at it. This is enough to run most of the test suite with `go test ./...`.
+
+From the repository root:
+
+```
+docker run --name pgx-pg -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres \
+  -e POSTGRES_DB=pgx_test --restart unless-stopped \
+  -v "$PWD/testsetup/postgresql_setup.sql:/docker-entrypoint-initdb.d/setup.sql:ro" \
+  -p 127.0.0.1:5432:5432 -d postgres:19
+
+until docker exec pgx-pg pg_isready -h localhost -U postgres; do echo 'awaiting for db is ready'; sleep 1; done
+
+export PGX_TEST_DATABASE="host=localhost port=5432 user=postgres password=postgres dbname=pgx_test"
+
+go test ./...
+```
+
+Notes:
+
+* If tests appear to pass unexpectedly quickly and you see `(cached)`, force a re-run with `go test -count=1 ./...`.
+* To cleanup run `docker rm -f -v pgx-pg`.
+
 ### Using an existing PostgreSQL cluster
 
 If you already have a PostgreSQL development server this is the quickest way to run the majority of
