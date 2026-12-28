@@ -1,6 +1,7 @@
 package pgproto3_test
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgproto3"
@@ -44,4 +45,38 @@ func TestBindBiggerThanMaxMessageBodyLen(t *testing.T) {
 	// 1 byte too big
 	_, err = (&pgproto3.Bind{Parameters: [][]byte{make([]byte, pgproto3.MaxMessageBodyLen-15)}}).Encode(nil)
 	require.Error(t, err)
+}
+
+func TestBindDecodeRejectsMismatchedParameterFormatCodes(t *testing.T) {
+	t.Parallel()
+
+	// Bind message with 2 parameter format codes and 3 parameters.
+	// The protocol only allows 0, 1, or parameterCount format codes.
+	src := []byte{
+		0,    // destination portal null terminator
+		0,    // prepared statement null terminator
+		0, 2, // parameter format code count = 2
+		0, 0, // format code 0 = text
+		0, 0, // format code 1 = text
+		0, 3, // parameter count = 3
+		0, 0, 0, 1, 'a', // parameter 0
+		0, 0, 0, 1, 'b', // parameter 1
+		0, 0, 0, 1, 'c', // parameter 2
+		0, 0, // result format code count = 0
+	}
+
+	var bind pgproto3.Bind
+	err := bind.Decode(src)
+	require.Error(t, err, "Bind.Decode should reject a format code count that is not 0, 1, or parameter count")
+}
+
+func TestBindMarshalJSONOutOfRangeFormatCodes(t *testing.T) {
+	t.Parallel()
+
+	bind := pgproto3.Bind{
+		ParameterFormatCodes: []int16{0, 0},
+		Parameters:           [][]byte{[]byte("a"), []byte("b"), []byte("c")},
+	}
+	_, err := json.Marshal(bind)
+	require.Error(t, err, "Bind.MarshalJSON should return an error instead of panicking")
 }
