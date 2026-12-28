@@ -7,7 +7,6 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
-	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5/internal/pgio"
 )
@@ -272,30 +271,19 @@ func arrayParseValue(src string, buf *bytes.Buffer, delimiter byte) (string, boo
 		return arrayParseQuotedValue(rest[1:], buf)
 	}
 
+	// The delimiter is compared as a code point, so a value >= 0x80 matches its two byte UTF-8 encoding. An ASCII
+	// delimiter cannot occur inside a multibyte UTF-8 sequence, so both searches are byte based.
+	end := strings.IndexByte(rest, '}')
 	if delimiter < 0x80 {
-		// An ASCII delimiter cannot occur inside a multibyte UTF-8 sequence, so a byte-wise search is safe.
-		for i := 0; i < len(rest); i++ {
-			if c := rest[i]; c == delimiter || c == '}' {
-				buf.Next(i)
-				return rest[:i], false, nil
-			}
+		if i := strings.IndexByte(rest, delimiter); i >= 0 && (end < 0 || i < end) {
+			end = i
 		}
-	} else {
-		// A non-ASCII delimiter is the rune with that code point, encoded as multiple bytes. Searching for the
-		// raw byte would match inside other runes and could return an empty element without consuming input.
-		delimiterString := string(rune(delimiter))
-		for i := 0; i < len(rest); {
-			if rest[i] == '}' {
-				buf.Next(i)
-				return rest[:i], false, nil
-			}
-			if strings.HasPrefix(rest[i:], delimiterString) {
-				buf.Next(i)
-				return rest[:i], false, nil
-			}
-			_, size := utf8.DecodeRuneInString(rest[i:])
-			i += size
-		}
+	} else if i := strings.Index(rest, string(rune(delimiter))); i >= 0 && (end < 0 || i < end) {
+		end = i
+	}
+	if end >= 0 {
+		buf.Next(end)
+		return rest[:end], false, nil
 	}
 
 	return "", false, io.EOF
