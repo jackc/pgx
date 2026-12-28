@@ -21,6 +21,56 @@ import (
 	"github.com/jackc/pgx/v5/pgxtest"
 )
 
+// https://github.com/jackc/pgx/issues/2782
+func TestRowsReadyForQueryBeforeCommandComplete(t *testing.T) {
+	script := &pgmock.Script{Steps: []pgmock.Step{
+		pgmock.ExpectAnyMessage(&pgproto3.StartupMessage{}),
+		pgmock.SendMessage(&pgproto3.AuthenticationOk{}),
+		pgmock.SendMessage(&pgproto3.ParameterStatus{Name: "standard_conforming_strings", Value: "on"}),
+		pgmock.SendMessage(&pgproto3.ParameterStatus{Name: "client_encoding", Value: "UTF8"}),
+		pgmock.SendMessage(&pgproto3.ReadyForQuery{TxStatus: 'I'}),
+		pgmock.ExpectMessage(&pgproto3.Query{String: "SELECT 1"}),
+		pgmock.SendMessage(&pgproto3.RowDescription{Fields: []pgproto3.FieldDescription{
+			{Name: []byte("n"), DataTypeOID: pgtype.Int4OID, DataTypeSize: 4, TypeModifier: -1},
+		}}),
+		pgmock.SendMessage(&pgproto3.ReadyForQuery{TxStatus: 'I'}),
+		pgmock.WaitForClose(),
+	}}
+	server := &pgmock.Connections{Scripts: []pgmock.ConnectionScript{{Run: func(c net.Conn) error {
+		return script.Run(pgproto3.NewBackend(c, c))
+	}}}}
+	t.Cleanup(func() { server.Close(); require.Empty(t, server.Errors) })
+
+	config, err := pgx.ParseConfig("host=127.0.0.1 user=test sslmode=disable")
+	require.NoError(t, err)
+	config.DialFunc = server.Dial
+	config.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
+	conn, err := pgx.ConnectConfig(t.Context(), config)
+	require.NoError(t, err)
+	guard := time.AfterFunc(time.Second, func() { conn.PgConn().Conn().SetDeadline(time.Now()) })
+	t.Cleanup(func() {
+		defer guard.Stop()
+		conn.Close(context.Background())
+		select {
+		case <-conn.PgConn().CleanupDone():
+		case <-time.After(time.Second):
+			t.Fatal("connection cleanup timed out")
+		}
+	})
+
+	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+	rows, err := conn.Query(ctx, "SELECT 1")
+	require.NoError(t, err)
+	require.False(t, rows.Next())
+	if ctx.Err() != nil {
+		t.Fatalf("Rows.Next waited past the query deadline: %v", rows.Err())
+	}
+	require.ErrorContains(t, rows.Err(), "ReadyForQuery")
+	rows.Close()
+	require.True(t, conn.IsClosed())
+}
+
 func TestRowsValuesFieldCountMismatch(t *testing.T) {
 	for _, valueCount := range []int{0, 1, 4} {
 		t.Run(fmt.Sprintf("values=%d", valueCount), func(t *testing.T) {
