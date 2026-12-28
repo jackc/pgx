@@ -1,14 +1,23 @@
 # Contributing
 
-## Choosing Between an Issue and a PR
+## Open an Issue, Not a PR
 
-In most cases, a clear bug report or feature request is more helpful than a PR. A PR is helpful when it saves the maintainer time. AI has made code very cheap. If all you did was ask an AI to fix a problem you encountered, please open an issue describing the problem. Include the prompt if it helps. Please skip PRs generated from open-ended prompts like "Find and fix a bug." Even a correct fix can cost more to review and maintain than the problem warrants.
+**Please open an issue unless your PR meets one of the exceptions below.** PRs that don't may be closed without review, even if the code is correct.
 
-There are a few cases where a PR can provide value.
+Writing the code is rarely the hard part anymore. If you asked an AI to fix a problem and it produced a patch, I can do the same thing from your issue. The PR doesn't save me any work, because I still have to review it, decide whether it is the right approach, and maintain the result.
 
-* Tiny fixes that obviously are correct (e.g. spelling, punctuation, etc.)
-* Changes where you explored several approaches and can explain the tradeoffs and why you chose this one. If the choice is still open, an issue describing the options may be more useful.
-* Proofs of concept that make a feature request easier to understand, even if the implementation is only for discussion.
+Before opening a PR, ask yourself: **what does this PR give the maintainer that a good issue would not?** "It already contains the fix" is not enough.
+
+What I can't generate is what you know: what you were doing, what went wrong, how to reproduce it, and why it matters to you. Put that in an issue. A minimal reproduction or failing test is especially valuable. If you have a patch or a useful prompt, you can link or include it there.
+
+A PR is welcome when it is:
+
+* A tiny, obviously correct fix, such as a typo or broken link.
+* A change where you explored several approaches and can explain, in your own words, the tradeoffs and why you chose this one. If the choice is still open, open an issue describing the options.
+* A proof of concept that makes a feature request easier to understand. Please mark it as a draft and expect it to be discussed rather than merged.
+* A change a maintainer asked you to submit as a PR.
+
+Please do not go looking for problems by asking an AI to "find and fix a bug" and submitting the results. If you haven't encountered the problem in real use, say so in the issue.
 
 ## Discuss Significant Changes
 

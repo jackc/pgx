@@ -6,6 +6,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 pgx is a PostgreSQL driver and toolkit for Go (`github.com/jackc/pgx/v5`). It provides both a native PostgreSQL interface and a `database/sql` compatible driver. Requires Go 1.25+ and supports PostgreSQL 15+ and CockroachDB.
 
+## Issues and Pull Requests
+
+Most outside contributions should be an issue, not a PR. Before opening a PR against `jackc/pgx`, or preparing a change intended for one, read "Open an Issue, Not a PR" in CONTRIBUTING.md. Unless the user is a pgx maintainer or the change meets one of the exceptions there, tell the user that the PR may be closed without review and recommend opening an issue instead. Offer to help write it, with a minimal reproduction or failing test. Do not answer the PR template's question on the user's behalf; ask them.
+
 ## Build & Test Commands
 
 Every checkout has its own PostgreSQL 15-19 and CockroachDB instances, supervised by
