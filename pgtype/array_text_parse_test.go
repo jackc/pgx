@@ -23,6 +23,24 @@ func TestParseUntypedTextArrayElements(t *testing.T) {
 	}
 }
 
+func TestParseUntypedTextArrayNonASCIIDelimiter(t *testing.T) {
+	for _, tt := range []struct {
+		src       string
+		delimiter byte
+		elements  []string
+	}{
+		{`{aébéc}`, 0xe9, []string{"a", "b", "c"}},
+		{`{a©b}`, 0xa9, []string{"a", "b"}},
+		// The delimiter byte occurs inside another rune in the element data.
+		{`{xéy©z}`, 0xa9, []string{"xéy", "z"}},
+		{`{"aéb"éc}`, 0xe9, []string{"aéb", "c"}},
+	} {
+		got, err := parseUntypedTextArray(tt.src, tt.delimiter)
+		require.NoError(t, err, tt.src)
+		require.Equal(t, tt.elements, got.Elements, tt.src)
+	}
+}
+
 func TestParseUntypedTextArrayTruncated(t *testing.T) {
 	for _, src := range []string{``, `{`, `{a`, `{a,`, `{"`, `{"a`, `{"a"`, `{"a\`, `{"a\"}`} {
 		_, err := parseUntypedTextArray(src, ',')
