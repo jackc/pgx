@@ -109,6 +109,7 @@ func (c *LRUCache) InvalidateAll() {
 }
 
 // GetInvalidated returns a slice of all statement descriptions invalidated since the last call to RemoveInvalidated.
+// The returned slice shares the cache's storage. It must not be used after RemoveInvalidated is called.
 func (c *LRUCache) GetInvalidated() []*pgconn.StatementDescription {
 	return c.invalidStmts
 }
