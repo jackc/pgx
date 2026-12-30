@@ -24,12 +24,13 @@ func (br *poolBatchResults) QueryRow() pgx.Row {
 }
 
 func (br *poolBatchResults) Close() error {
-	err := br.br.Close()
-	if br.c != nil {
-		br.c.Release()
-		br.c = nil
-	}
-	return err
+	defer func() {
+		if br.c != nil {
+			br.c.Release()
+			br.c = nil
+		}
+	}()
+	return br.br.Close()
 }
 
 func (br *poolBatchResults) Tx() pgx.Tx {

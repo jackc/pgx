@@ -23,24 +23,26 @@ func (tx *Tx) Begin(ctx context.Context) (pgx.Tx, error) {
 // the commit fails with a rollback status (e.g. the transaction was already in a broken state) then ErrTxCommitRollback
 // will be returned.
 func (tx *Tx) Commit(ctx context.Context) error {
-	err := tx.t.Commit(ctx)
-	if tx.c != nil {
-		tx.c.Release()
-		tx.c = nil
-	}
-	return err
+	defer func() {
+		if tx.c != nil {
+			tx.c.Release()
+			tx.c = nil
+		}
+	}()
+	return tx.t.Commit(ctx)
 }
 
 // Rollback rolls back the transaction and returns the associated connection back to the Pool. Rollback will return
 // where an error where errors.Is(ErrTxClosed) is true if the Tx is already closed, but is otherwise safe to call
 // multiple times. Hence, defer tx.Rollback() is safe even if tx.Commit() will be called first in a non-error condition.
 func (tx *Tx) Rollback(ctx context.Context) error {
-	err := tx.t.Rollback(ctx)
-	if tx.c != nil {
-		tx.c.Release()
-		tx.c = nil
-	}
-	return err
+	defer func() {
+		if tx.c != nil {
+			tx.c.Release()
+			tx.c = nil
+		}
+	}()
+	return tx.t.Rollback(ctx)
 }
 
 func (tx *Tx) CopyFrom(ctx context.Context, tableName pgx.Identifier, columnNames []string, rowSrc pgx.CopyFromSource) (int64, error) {

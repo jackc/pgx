@@ -34,11 +34,13 @@ type poolRows struct {
 }
 
 func (rows *poolRows) Close() {
+	defer func() {
+		if rows.c != nil {
+			rows.c.Release()
+			rows.c = nil
+		}
+	}()
 	rows.r.Close()
-	if rows.c != nil {
-		rows.c.Release()
-		rows.c = nil
-	}
 }
 
 func (rows *poolRows) Err() error {
@@ -61,26 +63,47 @@ func (rows *poolRows) Next() bool {
 		return false
 	}
 
+	panicked := true
+	defer func() {
+		if panicked {
+			rows.Close()
+		}
+	}()
 	n := rows.r.Next()
 	if !n {
 		rows.Close()
 	}
+	panicked = false
 	return n
 }
 
 func (rows *poolRows) Scan(dest ...any) error {
+	panicked := true
+	defer func() {
+		if panicked {
+			rows.Close()
+		}
+	}()
 	err := rows.r.Scan(dest...)
 	if err != nil {
 		rows.Close()
 	}
+	panicked = false
 	return err
 }
 
 func (rows *poolRows) Values() ([]any, error) {
+	panicked := true
+	defer func() {
+		if panicked {
+			rows.Close()
+		}
+	}()
 	values, err := rows.r.Values()
 	if err != nil {
 		rows.Close()
 	}
+	panicked = false
 	return values, err
 }
 
