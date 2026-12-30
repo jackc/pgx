@@ -272,6 +272,11 @@ func NewWithConfig(ctx context.Context, config *Config) (*Pool, error) {
 		return nil, errors.New("HealthCheckPeriod must be greater than 0")
 	}
 
+	// As in New2: negative minimums panic in createIdleResources.
+	if config.MinConns < 0 || config.MinIdleConns < 0 || config.MinConns > config.MaxConns || config.MinIdleConns > config.MaxConns {
+		return nil, errors.New("invalid pool size")
+	}
+
 	beforeConnect := config.BeforeConnect
 	factory := func(ctx context.Context) (*pgx.Conn, error) {
 		connConfig := config.ConnConfig.Copy()

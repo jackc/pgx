@@ -1905,3 +1905,33 @@ func TestNewWithConfigRejectsNonPositiveHealthCheckPeriod(t *testing.T) {
 		})
 	}
 }
+
+func TestNewWithConfigRejectsInvalidPoolSize(t *testing.T) {
+	t.Parallel()
+
+	// No connection is attempted, so no server is needed.
+	const connString = "host=127.0.0.1 port=1 user=x dbname=x"
+
+	for _, tt := range []struct {
+		name   string
+		mutate func(*pgxpool.Config)
+	}{
+		{"negative min conns", func(c *pgxpool.Config) { c.MinConns = -1; c.MinIdleConns = -1 }},
+		{"min conns above max", func(c *pgxpool.Config) { c.MaxConns = 1; c.MinConns = 2 }},
+		{"min idle conns above max", func(c *pgxpool.Config) { c.MaxConns = 1; c.MinIdleConns = 2 }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			config, err := pgxpool.ParseConfig(connString)
+			require.NoError(t, err)
+			tt.mutate(config)
+
+			pool, err := pgxpool.NewWithConfig(context.Background(), config)
+			if pool != nil {
+				defer pool.Close()
+			}
+			require.ErrorContains(t, err, "invalid pool size")
+		})
+	}
+}
