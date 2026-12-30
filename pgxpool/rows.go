@@ -28,9 +28,10 @@ type errRow struct {
 func (e errRow) Scan(dest ...any) error { return e.err }
 
 type poolRows struct {
-	r   pgx.Rows
-	c   *Conn
-	err error
+	r          pgx.Rows
+	c          *Conn
+	err        error
+	panicClose func() // closes the owning batch results after a panic
 }
 
 func (rows *poolRows) Close() {
@@ -67,6 +68,9 @@ func (rows *poolRows) Next() bool {
 	defer func() {
 		if panicked {
 			rows.Close()
+			if rows.panicClose != nil {
+				rows.panicClose()
+			}
 		}
 	}()
 	n := rows.r.Next()
@@ -82,6 +86,9 @@ func (rows *poolRows) Scan(dest ...any) error {
 	defer func() {
 		if panicked {
 			rows.Close()
+			if rows.panicClose != nil {
+				rows.panicClose()
+			}
 		}
 	}()
 	err := rows.r.Scan(dest...)
@@ -97,6 +104,9 @@ func (rows *poolRows) Values() ([]any, error) {
 	defer func() {
 		if panicked {
 			rows.Close()
+			if rows.panicClose != nil {
+				rows.panicClose()
+			}
 		}
 	}()
 	values, err := rows.r.Values()
@@ -120,9 +130,10 @@ func (rows *poolRows) TypeMap() *pgtype.Map {
 }
 
 type poolRow struct {
-	r   pgx.Row
-	c   *Conn
-	err error
+	r          pgx.Row
+	c          *Conn
+	err        error
+	panicClose func() // closes the owning batch results after a panic
 }
 
 func (row *poolRow) Scan(dest ...any) error {
@@ -132,8 +143,13 @@ func (row *poolRow) Scan(dest ...any) error {
 
 	panicked := true
 	defer func() {
-		if panicked && row.c != nil {
-			row.c.Release()
+		if panicked {
+			if row.c != nil {
+				row.c.Release()
+			}
+			if row.panicClose != nil {
+				row.panicClose()
+			}
 		}
 	}()
 	err := row.r.Scan(dest...)

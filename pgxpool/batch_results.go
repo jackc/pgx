@@ -12,15 +12,42 @@ type poolBatchResults struct {
 }
 
 func (br *poolBatchResults) Exec() (pgconn.CommandTag, error) {
-	return br.br.Exec()
+	panicked := true
+	defer func() {
+		if panicked {
+			br.Close()
+		}
+	}()
+	tag, err := br.br.Exec()
+	panicked = false
+	return tag, err
 }
 
 func (br *poolBatchResults) Query() (pgx.Rows, error) {
-	return br.br.Query()
+	panicked := true
+	defer func() {
+		if panicked {
+			br.Close()
+		}
+	}()
+	rows, err := br.br.Query()
+	panicked = false
+	if err != nil {
+		return rows, err
+	}
+	return &poolRows{r: rows, panicClose: func() { br.Close() }}, nil
 }
 
 func (br *poolBatchResults) QueryRow() pgx.Row {
-	return br.br.QueryRow()
+	panicked := true
+	defer func() {
+		if panicked {
+			br.Close()
+		}
+	}()
+	row := br.br.QueryRow()
+	panicked = false
+	return &poolRow{r: row, panicClose: func() { br.Close() }}
 }
 
 func (br *poolBatchResults) Close() error {

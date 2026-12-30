@@ -832,12 +832,20 @@ func (p *Pool) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, er
 		return errRows{err: err}, err
 	}
 
+	panicked := true
+	defer func() {
+		if panicked {
+			c.Release()
+		}
+	}()
 	rows, err := c.Query(ctx, sql, args...)
 	if err != nil {
 		c.Release()
+		panicked = false
 		return errRows{err: err}, err
 	}
 
+	panicked = false
 	return c.getPoolRows(rows), nil
 }
 
@@ -859,7 +867,14 @@ func (p *Pool) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
 		return errRow{err: err}
 	}
 
+	panicked := true
+	defer func() {
+		if panicked {
+			c.Release()
+		}
+	}()
 	row := c.QueryRow(ctx, sql, args...)
+	panicked = false
 	return c.getPoolRow(row)
 }
 
@@ -872,7 +887,14 @@ func (p *Pool) SendBatch(ctx context.Context, b *pgx.Batch) pgx.BatchResults {
 		return pgx.FailedBatchResults(b, err)
 	}
 
+	panicked := true
+	defer func() {
+		if panicked {
+			c.Release()
+		}
+	}()
 	br := c.SendBatch(ctx, b)
+	panicked = false
 	if tx := br.Tx(); tx != nil {
 		return &poolBatchResults{br: br, tx: &Tx{t: tx, c: c}}
 	}
@@ -898,12 +920,20 @@ func (p *Pool) BeginTx(ctx context.Context, txOptions pgx.TxOptions) (pgx.Tx, er
 		return nil, err
 	}
 
+	panicked := true
+	defer func() {
+		if panicked {
+			c.Release()
+		}
+	}()
 	t, err := c.BeginTx(ctx, txOptions)
 	if err != nil {
 		c.Release()
+		panicked = false
 		return nil, err
 	}
 
+	panicked = false
 	return &Tx{t: t, c: c}, nil
 }
 
