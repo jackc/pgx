@@ -28,20 +28,17 @@ type errRow struct {
 func (e errRow) Scan(dest ...any) error { return e.err }
 
 type poolRows struct {
-	r          pgx.Rows
-	c          *Conn
-	err        error
-	panicClose func() // closes the owning batch results after a panic
+	r   pgx.Rows
+	c   *Conn
+	err error
 }
 
 func (rows *poolRows) Close() {
-	defer func() {
-		if rows.c != nil {
-			rows.c.Release()
-			rows.c = nil
-		}
-	}()
 	rows.r.Close()
+	if rows.c != nil {
+		rows.c.Release()
+		rows.c = nil
+	}
 }
 
 func (rows *poolRows) Err() error {
@@ -64,56 +61,26 @@ func (rows *poolRows) Next() bool {
 		return false
 	}
 
-	panicked := true
-	defer func() {
-		if panicked {
-			rows.Close()
-			if rows.panicClose != nil {
-				rows.panicClose()
-			}
-		}
-	}()
 	n := rows.r.Next()
 	if !n {
 		rows.Close()
 	}
-	panicked = false
 	return n
 }
 
 func (rows *poolRows) Scan(dest ...any) error {
-	panicked := true
-	defer func() {
-		if panicked {
-			rows.Close()
-			if rows.panicClose != nil {
-				rows.panicClose()
-			}
-		}
-	}()
 	err := rows.r.Scan(dest...)
 	if err != nil {
 		rows.Close()
 	}
-	panicked = false
 	return err
 }
 
 func (rows *poolRows) Values() ([]any, error) {
-	panicked := true
-	defer func() {
-		if panicked {
-			rows.Close()
-			if rows.panicClose != nil {
-				rows.panicClose()
-			}
-		}
-	}()
 	values, err := rows.r.Values()
 	if err != nil {
 		rows.Close()
 	}
-	panicked = false
 	return values, err
 }
 
@@ -130,10 +97,9 @@ func (rows *poolRows) TypeMap() *pgtype.Map {
 }
 
 type poolRow struct {
-	r          pgx.Row
-	c          *Conn
-	err        error
-	panicClose func() // closes the owning batch results after a panic
+	r   pgx.Row
+	c   *Conn
+	err error
 }
 
 func (row *poolRow) Scan(dest ...any) error {
@@ -143,13 +109,8 @@ func (row *poolRow) Scan(dest ...any) error {
 
 	panicked := true
 	defer func() {
-		if panicked {
-			if row.c != nil {
-				row.c.Release()
-			}
-			if row.panicClose != nil {
-				row.panicClose()
-			}
+		if panicked && row.c != nil {
+			row.c.Release()
 		}
 	}()
 	err := row.r.Scan(dest...)
