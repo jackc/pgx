@@ -1552,10 +1552,10 @@ func (c *Conn) deallocateInvalidatedCachedStatements(ctx context.Context) error 
 		return fmt.Errorf("failed to deallocate cached statement(s): %w", err)
 	}
 
-	c.statementCache.RemoveInvalidated()
 	for _, sd := range invalidatedStatements {
 		delete(c.preparedStatements, sd.Name)
 	}
+	c.statementCache.RemoveInvalidated()
 
 	return nil
 }
