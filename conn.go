@@ -443,6 +443,7 @@ func (c *Conn) WaitForNotification(ctx context.Context) (*pgconn.Notification, e
 	// Return already received notification immediately
 	if len(c.notifications) > 0 {
 		n = c.notifications[0]
+		c.notifications[0] = nil // release the reference held by the backing array
 		c.notifications = c.notifications[1:]
 		return n, nil
 	}
@@ -450,6 +451,7 @@ func (c *Conn) WaitForNotification(ctx context.Context) (*pgconn.Notification, e
 	err := c.pgConn.WaitForNotification(ctx)
 	if len(c.notifications) > 0 {
 		n = c.notifications[0]
+		c.notifications[0] = nil // release the reference held by the backing array
 		c.notifications = c.notifications[1:]
 	}
 	return n, err
