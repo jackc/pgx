@@ -165,3 +165,63 @@ func TestPoolBatchResultsClosePanicReleasesConn(t *testing.T) {
 	requirePanic(t, func() { _ = br.Close() })
 	require.Eventually(t, func() bool { return pool.Stat().AcquiredConns() == 0 }, time.Second, time.Millisecond)
 }
+
+func TestPoolBatchBeginTxScanPanicRollsBackAndReleasesConn(t *testing.T) {
+	remainingCallbackRan := false
+	pool := newPanicTestPool(t, nil,
+		pgmock.ExpectAnyMessage(&pgproto3.Query{}),
+		pgmock.SendMessage(&pgproto3.CommandComplete{CommandTag: []byte("BEGIN")}),
+		pgmock.SendMessage(&pgproto3.RowDescription{Fields: []pgproto3.FieldDescription{{Name: []byte("?column?"), DataTypeOID: 25, DataTypeSize: -1, TypeModifier: -1}}}),
+		pgmock.SendMessage(&pgproto3.DataRow{Values: [][]byte{[]byte("x")}}),
+		pgmock.SendMessage(&pgproto3.CommandComplete{CommandTag: []byte("SELECT 1")}),
+		pgmock.SendMessage(&pgproto3.RowDescription{Fields: []pgproto3.FieldDescription{{Name: []byte("?column?"), DataTypeOID: 23, DataTypeSize: 4, TypeModifier: -1}}}),
+		pgmock.SendMessage(&pgproto3.DataRow{Values: [][]byte{[]byte("1")}}),
+		pgmock.SendMessage(&pgproto3.CommandComplete{CommandTag: []byte("SELECT 1")}),
+		pgmock.SendMessage(&pgproto3.ReadyForQuery{TxStatus: 'T'}),
+		pgmock.ExpectAnyMessage(&pgproto3.Query{}),
+		pgmock.SendMessage(&pgproto3.CommandComplete{CommandTag: []byte("ROLLBACK")}),
+		pgmock.SendMessage(&pgproto3.ReadyForQuery{TxStatus: 'I'}),
+		pgmock.WaitForClose(),
+	)
+
+	batch := &pgx.Batch{}
+	batch.BeginTx(pgx.TxOptions{})
+	batch.Queue("select 'x'")
+	batch.Queue("select 1").Query(func(pgx.Rows) error { remainingCallbackRan = true; return nil })
+	br := pool.SendBatch(context.Background(), batch)
+	_, err := br.Exec()
+	require.NoError(t, err)
+	requirePanic(t, func() { _ = br.QueryRow().Scan(&panicScanner{}) })
+	require.False(t, remainingCallbackRan)
+	require.Eventually(t, func() bool { return pool.Stat().AcquiredConns() == 0 }, time.Second, time.Millisecond)
+	require.EqualValues(t, 1, pool.Stat().TotalConns())
+}
+
+func TestPoolBatchBeginTxCallbackPanicRollsBackAndReleasesConn(t *testing.T) {
+	remainingCallbackRan := false
+	pool := newPanicTestPool(t, nil,
+		pgmock.ExpectAnyMessage(&pgproto3.Query{}),
+		pgmock.SendMessage(&pgproto3.CommandComplete{CommandTag: []byte("BEGIN")}),
+		pgmock.SendMessage(&pgproto3.RowDescription{Fields: []pgproto3.FieldDescription{{Name: []byte("?column?"), DataTypeOID: 23, DataTypeSize: 4, TypeModifier: -1}}}),
+		pgmock.SendMessage(&pgproto3.DataRow{Values: [][]byte{[]byte("1")}}),
+		pgmock.SendMessage(&pgproto3.CommandComplete{CommandTag: []byte("SELECT 1")}),
+		pgmock.SendMessage(&pgproto3.RowDescription{Fields: []pgproto3.FieldDescription{{Name: []byte("?column?"), DataTypeOID: 23, DataTypeSize: 4, TypeModifier: -1}}}),
+		pgmock.SendMessage(&pgproto3.DataRow{Values: [][]byte{[]byte("1")}}),
+		pgmock.SendMessage(&pgproto3.CommandComplete{CommandTag: []byte("SELECT 1")}),
+		pgmock.SendMessage(&pgproto3.ReadyForQuery{TxStatus: 'T'}),
+		pgmock.ExpectAnyMessage(&pgproto3.Query{}),
+		pgmock.SendMessage(&pgproto3.CommandComplete{CommandTag: []byte("ROLLBACK")}),
+		pgmock.SendMessage(&pgproto3.ReadyForQuery{TxStatus: 'I'}),
+		pgmock.WaitForClose(),
+	)
+
+	batch := &pgx.Batch{}
+	batch.BeginTx(pgx.TxOptions{})
+	batch.Queue("select 1").Query(func(pgx.Rows) error { panic("callback panic") })
+	batch.Queue("select 1").Query(func(pgx.Rows) error { remainingCallbackRan = true; return nil })
+	br := pool.SendBatch(context.Background(), batch)
+	requirePanic(t, func() { _ = br.Close() })
+	require.False(t, remainingCallbackRan)
+	require.Eventually(t, func() bool { return pool.Stat().AcquiredConns() == 0 }, time.Second, time.Millisecond)
+	require.EqualValues(t, 1, pool.Stat().TotalConns())
+}

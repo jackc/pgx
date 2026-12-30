@@ -563,9 +563,10 @@ func (br *emptyBatchResults) Tx() Tx {
 // txBatchResults are the results of a batch that begins a transaction with [Batch.BeginTx].
 type txBatchResults struct {
 	BatchResults
-	tx     *dbTx
-	closed bool
-	err    error
+	tx      *dbTx
+	closing bool
+	closed  bool
+	err     error
 }
 
 func (br *txBatchResults) Tx() Tx {
@@ -576,12 +577,14 @@ func (br *txBatchResults) Tx() Tx {
 // the batch was never sent, the transaction as well. Only the first call does this: once the transaction has been
 // committed or rolled back the connection may already be in use elsewhere and must not be touched.
 func (br *txBatchResults) Close() error {
-	if br.closed {
+	if br.closed || br.closing {
 		return br.err
 	}
-	br.closed = true
+	br.closing = true
+	defer func() { br.closing = false }()
 
 	br.err = br.BatchResults.Close()
+	br.closed = true
 	if br.tx.conn.PgConn().TxStatus() == 'I' {
 		br.tx.closed = true
 	}

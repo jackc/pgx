@@ -896,10 +896,10 @@ func (p *Pool) SendBatch(ctx context.Context, b *pgx.Batch) pgx.BatchResults {
 	br := c.SendBatch(ctx, b)
 	panicked = false
 	if tx := br.Tx(); tx != nil {
-		return &poolBatchResults{br: br, tx: &Tx{t: tx, c: c}}
+		return &poolBatchResults{br: br, b: b, tx: &Tx{t: tx, c: c}}
 	}
 
-	return &poolBatchResults{br: br, c: c}
+	return &poolBatchResults{br: br, b: b, c: c}
 }
 
 // Begin acquires a connection from the [Pool] and starts a transaction. Unlike [database/sql], the context only affects the begin command. i.e. there is no
