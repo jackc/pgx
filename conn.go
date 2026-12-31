@@ -555,13 +555,7 @@ optionLoop:
 
 	defer func() {
 		if err != nil {
-			if sc := c.statementCache; sc != nil {
-				sc.Invalidate(sql)
-			}
-
-			if sc := c.descriptionCache; sc != nil {
-				sc.Invalidate(sql)
-			}
+			c.invalidateCachesOnError(sql, err)
 		}
 	}()
 
@@ -1515,6 +1509,55 @@ order by attnum`,
 	}
 
 	return fields, nil
+}
+
+func (c *Conn) invalidateCachesOnError(sql string, err error) {
+	if !shouldInvalidateCache(err) {
+		return
+	}
+
+	if sc := c.statementCache; sc != nil {
+		sc.Invalidate(sql)
+	}
+
+	if sc := c.descriptionCache; sc != nil {
+		sc.Invalidate(sql)
+	}
+}
+
+// shouldInvalidateCache reports whether an error from executing a cached
+// statement or description should invalidate the corresponding cache entry.
+//
+// Errors are conservatively treated as requiring invalidation unless they are
+// known PostgreSQL runtime errors that do not indicate a stale prepared
+// statement or cached statement description.
+func shouldInvalidateCache(err error) bool {
+	if err == nil {
+		return false
+	}
+
+	pgErr, ok := err.(*pgconn.PgError)
+	if !ok || len(pgErr.Code) < 2 {
+		return true
+	}
+
+	switch pgErr.Code[:2] {
+	case "23", // Integrity Constraint Violation
+		"40", // Transaction Rollback
+		"53": // Insufficient Resources
+		return false
+	}
+
+	switch pgErr.Code {
+	case "25006", // read_only_sql_transaction
+		"25P02", // in_failed_sql_transaction
+		"44000", // with_check_option_violation
+		"55P03", // lock_not_available
+		"57014": // query_canceled
+		return false
+	}
+
+	return true
 }
 
 func (c *Conn) deallocateInvalidatedCachedStatements(ctx context.Context) error {

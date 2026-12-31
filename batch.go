@@ -602,7 +602,7 @@ func FailedBatchResults(b *Batch, err error) BatchResults {
 
 // invalidates statement and description caches on batch results error
 func invalidateCachesOnBatchResultsError(conn *Conn, b *Batch, err error) {
-	if err != nil && conn != nil && b != nil {
+	if conn != nil && b != nil && shouldInvalidateCache(err) {
 		if sc := conn.statementCache; sc != nil {
 			for _, bi := range b.QueuedQueries {
 				sc.Invalidate(bi.SQL)
