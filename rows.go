@@ -196,13 +196,7 @@ func (rows *baseRows) Close() {
 	}
 
 	if rows.err != nil && rows.conn != nil && rows.sql != "" {
-		if sc := rows.conn.statementCache; sc != nil {
-			sc.Invalidate(rows.sql)
-		}
-
-		if sc := rows.conn.descriptionCache; sc != nil {
-			sc.Invalidate(rows.sql)
-		}
+		rows.conn.invalidateCachesOnError(rows.sql, rows.err)
 	}
 
 	if rows.batchTracer != nil {
