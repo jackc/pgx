@@ -715,6 +715,48 @@ func TestLogQueryArgsTruncation(t *testing.T) {
 	}
 }
 
+func TestLogQueryArgsOmitsQueryOptions(t *testing.T) {
+	t.Parallel()
+
+	namedArgs := pgx.NamedArgs{"x": "a"}
+
+	for _, tt := range []struct {
+		name string
+		args []any
+		want []any
+	}{
+		{name: "no args", args: nil, want: []any{}},
+		{name: "no options", args: []any{"a", "b"}, want: []any{"a", "b"}},
+		{name: "only options", args: []any{pgx.QueryExecModeExec}, want: []any{}},
+		{
+			name: "all options",
+			args: []any{pgx.QueryResultFormatsByOID{25: 1}, pgx.QueryExecModeExec, pgx.QueryResultFormats{1}, "a", "b"},
+			want: []any{"a", "b"},
+		},
+		{name: "option before query rewriter", args: []any{pgx.QueryExecModeExec, namedArgs}, want: []any{namedArgs}},
+		{name: "option after query rewriter", args: []any{namedArgs, pgx.QueryExecModeExec}, want: []any{namedArgs}},
+		{
+			name: "option type after first argument is an argument",
+			args: []any{pgx.QueryExecModeExec, "a", pgx.QueryExecModeExec},
+			want: []any{"a", pgx.QueryExecModeExec},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			logger := &testLogger{}
+			tracer := &tracelog.TraceLog{Logger: logger, LogLevel: tracelog.LogLevelTrace}
+
+			ctx := tracer.TraceQueryStart(context.Background(), &pgx.Conn{}, pgx.TraceQueryStartData{SQL: "select 1", Args: tt.args})
+			tracer.TraceQueryEnd(ctx, &pgx.Conn{}, pgx.TraceQueryEndData{})
+
+			logs := logger.FilterByMsg("Query")
+			require.Len(t, logs, 1)
+			require.Equal(t, tt.want, logs[0].data["args"])
+		})
+	}
+}
+
 func TestLogQueryArgsDefaultConfig(t *testing.T) {
 	t.Parallel()
 
