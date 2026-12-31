@@ -3,10 +3,16 @@ package pgx
 import (
 	"context"
 	"fmt"
+	"net"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/jackc/pgx/v5/internal/pgmock"
+	"github.com/jackc/pgx/v5/internal/stmtcache"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgproto3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -86,4 +92,47 @@ func TestSendBatchReleasesParams(t *testing.T) {
 			require.NoError(t, br.Close())
 		})
 	}
+}
+
+// Ensures deallocating invalidated cached statements does not panic when the
+// invalidated slice is small enough for RemoveInvalidated to clear it in place.
+func TestDeallocateInvalidatedCachedStatements(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	client, server := net.Pipe()
+	defer client.Close()
+
+	script := &pgmock.Script{Steps: []pgmock.Step{
+		pgmock.ExpectAnyMessage(&pgproto3.StartupMessage{}),
+		pgmock.SendMessage(&pgproto3.AuthenticationOk{}),
+		pgmock.SendMessage(&pgproto3.ParameterStatus{Name: "standard_conforming_strings", Value: "on"}),
+		pgmock.SendMessage(&pgproto3.ParameterStatus{Name: "client_encoding", Value: "UTF8"}),
+		pgmock.SendMessage(&pgproto3.ReadyForQuery{TxStatus: 'I'}),
+		pgmock.ExpectMessage(&pgproto3.Close{ObjectType: 'S', Name: "stmt1"}),
+		pgmock.ExpectMessage(&pgproto3.Sync{}),
+		pgmock.SendMessage(&pgproto3.CloseComplete{}),
+		pgmock.SendMessage(&pgproto3.ReadyForQuery{TxStatus: 'I'}),
+	}}
+	serverDone := make(chan error, 1)
+	go func() {
+		defer server.Close()
+		serverDone <- script.Run(pgproto3.NewBackend(server, server))
+	}()
+
+	config, err := ParseConfig("host=localhost sslmode=disable")
+	require.NoError(t, err)
+	config.DialFunc = func(context.Context, string, string) (net.Conn, error) { return client, nil }
+	conn, err := ConnectConfig(ctx, config)
+	require.NoError(t, err)
+
+	conn.statementCache = stmtcache.NewLRUCache(1)
+	sd1 := &pgconn.StatementDescription{Name: "stmt1", SQL: "select 1"}
+	conn.statementCache.Put(sd1)
+	conn.statementCache.Put(&pgconn.StatementDescription{Name: "stmt2", SQL: "select 2"})
+	conn.preparedStatements = map[string]*pgconn.StatementDescription{"stmt1": sd1}
+
+	require.NoError(t, conn.deallocateInvalidatedCachedStatements(ctx))
+	assert.NotContains(t, conn.preparedStatements, "stmt1")
+	require.NoError(t, <-serverDone)
 }
