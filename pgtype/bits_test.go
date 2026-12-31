@@ -92,3 +92,32 @@ func TestBitsLenExceedsBytes(t *testing.T) {
 	_, err = pgtype.NewMap().Encode(pgtype.VarbitOID, pgtype.TextFormatCode, bits, nil)
 	require.Error(t, err)
 }
+
+func TestBitsTextScanRejectsInvalidCharacters(t *testing.T) {
+	m := pgtype.NewMap()
+
+	// Every character of a text bit string must be '0' or '1'. Anything else
+	// used to be silently treated as '0', so invalid input decoded to a
+	// wrong value instead of an error.
+	for _, src := range []string{"2", "10x01", "abc", "1 0", "10\n01"} {
+		var got pgtype.Bits
+		err := m.Scan(pgtype.VarbitOID, pgtype.TextFormatCode, []byte(src), &got)
+		require.Error(t, err, "src %q", src)
+	}
+
+	// The database/sql Scanner path uses the same text scan plan.
+	var scanned pgtype.Bits
+	require.Error(t, scanned.Scan("2"))
+
+	// DecodeValue goes through the same plan.
+	_, err := pgtype.BitsCodec{}.DecodeValue(m, pgtype.VarbitOID, pgtype.TextFormatCode, []byte("2"))
+	require.Error(t, err)
+
+	// Valid inputs still scan exactly as before, including the empty string.
+	var got pgtype.Bits
+	require.NoError(t, m.Scan(pgtype.VarbitOID, pgtype.TextFormatCode, []byte("1010"), &got))
+	require.Equal(t, pgtype.Bits{Bytes: []byte{0xa0}, Len: 4, Valid: true}, got)
+
+	require.NoError(t, m.Scan(pgtype.VarbitOID, pgtype.TextFormatCode, []byte(""), &got))
+	require.Equal(t, pgtype.Bits{Bytes: []byte{}, Len: 0, Valid: true}, got)
+}

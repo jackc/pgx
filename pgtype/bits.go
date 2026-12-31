@@ -215,10 +215,14 @@ func (scanPlanTextAnyToBitsScanner) Scan(src []byte, dst any) error {
 	buf := make([]byte, byteLen)
 
 	for i, b := range src {
-		if b == '1' {
+		switch b {
+		case '0':
+		case '1':
 			byteIdx := i / 8
 			bitIdx := uint(i % 8)
 			buf[byteIdx] |= 128 >> bitIdx
+		default:
+			return fmt.Errorf("invalid bit string %q: byte %d is %q, must be '0' or '1'", src, i, b)
 		}
 	}
 
