@@ -15,7 +15,7 @@ type anyScanner struct{ v any }
 
 func (s *anyScanner) Scan(v any) error { s.v = v; return nil }
 
-// A sql.Scanner must receive the same text whether PostgreSQL sent the numeric as text or as binary.
+// A sql.Scanner, string or pgtype.Text must receive the same text whether PostgreSQL sent the numeric as text or as binary.
 func TestNumericBinaryToSQLScannerMatchesServerText(t *testing.T) {
 	defaultConnTestRunner.RunTest(context.Background(), t, func(ctx context.Context, t testing.TB, conn *pgx.Conn) {
 		pgxtest.SkipCockroachDB(t, conn, "Server formats some numerics differently in text")
@@ -31,6 +31,20 @@ func TestNumericBinaryToSQLScannerMatchesServerText(t *testing.T) {
 			err = conn.QueryRow(ctx, "select $1::text::numeric", pgx.QueryResultFormats{pgx.BinaryFormatCode}, s).Scan(&fromBinary)
 			require.NoError(t, err, s)
 			assert.Equal(t, fromText.v, fromBinary.v, s)
+
+			var strFromText, strFromBinary string
+			err = conn.QueryRow(ctx, "select $1::text::numeric", pgx.QueryResultFormats{pgx.TextFormatCode}, s).Scan(&strFromText)
+			require.NoError(t, err, s)
+			err = conn.QueryRow(ctx, "select $1::text::numeric", pgx.QueryResultFormats{pgx.BinaryFormatCode}, s).Scan(&strFromBinary)
+			require.NoError(t, err, s)
+			assert.Equal(t, strFromText, strFromBinary, s)
+
+			var textFromText, textFromBinary pgtype.Text
+			err = conn.QueryRow(ctx, "select $1::text::numeric", pgx.QueryResultFormats{pgx.TextFormatCode}, s).Scan(&textFromText)
+			require.NoError(t, err, s)
+			err = conn.QueryRow(ctx, "select $1::text::numeric", pgx.QueryResultFormats{pgx.BinaryFormatCode}, s).Scan(&textFromBinary)
+			require.NoError(t, err, s)
+			assert.Equal(t, textFromText, textFromBinary, s)
 		}
 	})
 }
@@ -67,6 +81,10 @@ func FuzzNumericBinaryToSQLScanner(f *testing.F) {
 		var n pgtype.Numeric
 		if err := m.Scan(pgtype.NumericOID, pgtype.BinaryFormatCode, src, &n); err != nil {
 			require.EqualError(t, gotErr, err.Error())
+			var str string
+			require.EqualError(t, m.Scan(pgtype.NumericOID, pgtype.BinaryFormatCode, src, &str), err.Error())
+			var text pgtype.Text
+			require.EqualError(t, m.Scan(pgtype.NumericOID, pgtype.BinaryFormatCode, src, &text), err.Error())
 			return
 		}
 		require.NoError(t, gotErr)
@@ -78,5 +96,13 @@ func FuzzNumericBinaryToSQLScanner(f *testing.F) {
 		want, err := m.Encode(pgtype.NumericOID, pgtype.TextFormatCode, n, nil)
 		require.NoError(t, err)
 		require.Equal(t, string(want), got.v)
+
+		var str string
+		require.NoError(t, m.Scan(pgtype.NumericOID, pgtype.BinaryFormatCode, src, &str))
+		require.Equal(t, string(want), str)
+
+		var text pgtype.Text
+		require.NoError(t, m.Scan(pgtype.NumericOID, pgtype.BinaryFormatCode, src, &text))
+		require.Equal(t, pgtype.Text{String: string(want), Valid: true}, text)
 	})
 }

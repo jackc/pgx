@@ -916,6 +916,10 @@ func (scanPlanBinaryNumericToTextScanner) Scan(src []byte, dst any) error {
 		return scanner.ScanText(Text{})
 	}
 
+	if s, ok := numericBinaryToText(src); ok {
+		return scanner.ScanText(Text{String: s, Valid: true})
+	}
+
 	var n Numeric
 
 	err := scanPlanBinaryNumericToNumericScanner{}.Scan(src, &n)
