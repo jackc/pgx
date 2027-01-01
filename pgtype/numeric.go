@@ -25,6 +25,8 @@ const (
 )
 
 const (
+	pgNumericNegSign = 0x4000
+
 	pgNumericNaN     = 0x00000000c0000000
 	pgNumericNaNSign = 0xc000
 
@@ -1001,6 +1003,73 @@ func (scanPlanTextNumericToInt64Scanner) Scan(src []byte, dst any) error {
 	return scanNumericToInt64Scanner(&n, scanner)
 }
 
+// numericBinaryToText converts a finite numeric from the binary format to the text format without building a Numeric.
+// ok is false for anything else, such as NaN, infinity or malformed input, which the caller must handle.
+func numericBinaryToText(src []byte) (text string, ok bool) {
+	r := pgio.NewReader(src)
+	ndigits := int(r.Uint16())
+	weight := int(r.Int16())
+	sign := r.Uint16()
+	dscale := int(r.Int16())
+	digits := r.Bytes(ndigits * 2)
+	if r.Finish() != nil || (sign != 0 && sign != pgNumericNegSign) || dscale < 0 {
+		return "", false
+	}
+
+	// digit returns the i'th base 10,000 digit, most significant first. Digits that are not sent are zero.
+	digit := func(i int) uint16 {
+		if i < 0 || i >= ndigits {
+			return 0
+		}
+		d, _ := pgio.Uint16Exact(digits[i*2 : i*2+2])
+		return d
+	}
+
+	if ndigits == 0 {
+		weight = -1 // zero has no integer digits, whatever its weight says
+	} else if digit(0) == 0 {
+		return "", false // PostgreSQL never sends leading zero digits
+	}
+	if dscale == 0 && ndigits > weight+1 {
+		return "", false // fractional digits with no display scale
+	}
+	for i := range ndigits {
+		if digit(i) >= nbase {
+			return "", false
+		}
+	}
+	appendPadded := func(buf []byte, d uint16) []byte {
+		return append(buf, byte('0'+d/1000), byte('0'+d/100%10), byte('0'+d/10%10), byte('0'+d%10))
+	}
+
+	var stack [64]byte
+	buf := append(stack[:0], '-')
+
+	if weight < 0 {
+		buf = append(buf, '0')
+	} else {
+		buf = strconv.AppendUint(buf, uint64(digit(0)), 10)
+		for i := 1; i <= weight; i++ {
+			buf = appendPadded(buf, digit(i))
+		}
+	}
+
+	if dscale > 0 {
+		buf = append(buf, '.')
+		end := len(buf) + dscale
+		for i := weight + 1; len(buf) < end; i++ {
+			buf = appendPadded(buf, digit(i))
+		}
+		buf = buf[:end]
+	}
+
+	// Never return a negative zero.
+	if sign == pgNumericNegSign && bytes.ContainsAny(buf, "123456789") {
+		return string(buf), true
+	}
+	return string(buf[1:]), true
+}
+
 func (c NumericCodec) DecodeDatabaseSQLValue(m *Map, oid uint32, format int16, src []byte) (driver.Value, error) {
 	if src == nil {
 		return nil, nil
@@ -1008,6 +1077,12 @@ func (c NumericCodec) DecodeDatabaseSQLValue(m *Map, oid uint32, format int16, s
 
 	if format == TextFormatCode {
 		return string(src), nil
+	}
+
+	if format == BinaryFormatCode {
+		if s, ok := numericBinaryToText(src); ok {
+			return s, nil
+		}
 	}
 
 	var n Numeric

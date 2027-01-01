@@ -236,11 +236,28 @@ type traceQueryData struct {
 	args      []any
 }
 
+// removeQueryOptions returns args without the leading query options. Like pgx, it stops looking for options at the first
+// argument that is not one, because everything from there on is sent to the server. A pgx.QueryRewriter is kept because it
+// can carry the query arguments, e.g. pgx.NamedArgs.
+func removeQueryOptions(args []any) []any {
+	filtered := make([]any, 0, len(args))
+	for i, arg := range args {
+		switch arg.(type) {
+		case pgx.QueryResultFormats, pgx.QueryResultFormatsByOID, pgx.QueryExecMode:
+		case pgx.QueryRewriter:
+			filtered = append(filtered, arg)
+		default:
+			return append(filtered, args[i:]...)
+		}
+	}
+	return filtered
+}
+
 func (tl *TraceLog) TraceQueryStart(ctx context.Context, conn *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
 	return context.WithValue(ctx, tracelogQueryCtxKey, &traceQueryData{
 		startTime: time.Now(),
 		sql:       data.SQL,
-		args:      data.Args,
+		args:      removeQueryOptions(data.Args),
 	})
 }
 

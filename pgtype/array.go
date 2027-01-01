@@ -100,9 +100,13 @@ func parseUntypedTextArray(src string, delimiter byte) (*untypedTextArray, error
 		delimiter = ','
 	}
 
+	// Each element after the first is preceded by a delimiter, so this is an upper bound on the element count for
+	// one-dimensional arrays. It is capped because delimiters may also occur inside quoted elements.
+	sizeHint := min(strings.Count(src, string(rune(delimiter)))+1, 1024)
+
 	dst := &untypedTextArray{
-		Elements:   []string{},
-		Quoted:     []bool{},
+		Elements:   make([]string, 0, sizeHint),
+		Quoted:     make([]bool, 0, sizeHint),
 		Dimensions: []ArrayDimension{},
 	}
 
@@ -214,7 +218,7 @@ func parseUntypedTextArray(src string, delimiter byte) (*untypedTextArray, error
 			}
 		default:
 			buf.UnreadRune()
-			value, quoted, err := arrayParseValue(buf, delimiter)
+			value, quoted, err := arrayParseValue(src, buf, delimiter)
 			if err != nil {
 				return nil, fmt.Errorf("invalid array value: %w", err)
 			}
@@ -258,59 +262,56 @@ func skipWhitespace(buf *bytes.Buffer) {
 	}
 }
 
-func arrayParseValue(buf *bytes.Buffer, delimiter byte) (string, bool, error) {
-	r, _, err := buf.ReadRune()
-	if err != nil {
-		return "", false, err
+// arrayParseValue parses the element at the current position of buf, which must hold the unread suffix of src. The
+// returned string shares memory with src unless the element contains escape sequences.
+func arrayParseValue(src string, buf *bytes.Buffer, delimiter byte) (string, bool, error) {
+	rest := src[len(src)-buf.Len():]
+	if rest != "" && rest[0] == '"' {
+		buf.Next(1)
+		return arrayParseQuotedValue(rest[1:], buf)
 	}
-	if r == '"' {
-		return arrayParseQuotedValue(buf)
-	}
-	buf.UnreadRune()
 
-	s := &bytes.Buffer{}
-
-	for {
-		r, _, err := buf.ReadRune()
-		if err != nil {
-			return "", false, err
+	// A single forward scan keeps parsing linear in the size of the array. The delimiter is compared as a code point,
+	// so a value >= 0x80 matches its two byte UTF-8 encoding.
+	for i, r := range rest {
+		if r == rune(delimiter) || r == '}' {
+			buf.Next(i)
+			return rest[:i], false, nil
 		}
-
-		switch r {
-		case rune(delimiter), '}':
-			buf.UnreadRune()
-			return s.String(), false, nil
-		}
-
-		s.WriteRune(r)
 	}
+
+	return "", false, io.EOF
 }
 
-func arrayParseQuotedValue(buf *bytes.Buffer) (string, bool, error) {
-	s := &bytes.Buffer{}
+// arrayParseQuotedValue parses a quoted element. rest is the unread suffix of buf, starting after the opening quote.
+func arrayParseQuotedValue(rest string, buf *bytes.Buffer) (string, bool, error) {
+	var unescaped strings.Builder
+	start := 0 // start of the pending run of literal bytes
 
-	for {
-		r, _, err := buf.ReadRune()
-		if err != nil {
-			return "", false, err
-		}
-
-		switch r {
+	for i := 0; i < len(rest); i++ {
+		switch rest[i] {
 		case '\\':
-			r, _, err = buf.ReadRune()
-			if err != nil {
-				return "", false, err
+			if unescaped.Cap() == 0 {
+				unescaped.Grow(i + 32)
 			}
+			unescaped.WriteString(rest[start:i])
+			i++ // the escaped byte begins the next literal run
+			start = i
 		case '"':
-			_, _, err = buf.ReadRune()
-			if err != nil {
-				return "", false, err
+			// The closing quote must be followed by at least one more byte.
+			if i+1 == len(rest) {
+				return "", false, io.EOF
 			}
-			buf.UnreadRune()
-			return s.String(), true, nil
+			buf.Next(i + 1)
+			if unescaped.Len() == 0 {
+				return rest[start:i], true, nil
+			}
+			unescaped.WriteString(rest[start:i])
+			return unescaped.String(), true, nil
 		}
-		s.WriteRune(r)
 	}
+
+	return "", false, io.EOF
 }
 
 func arrayParseInteger(buf *bytes.Buffer) (int32, error) {
@@ -364,15 +365,28 @@ func quoteArrayElement(src string) string {
 	return `"` + quoteArrayReplacer.Replace(src) + `"`
 }
 
-func quoteArrayElementIfNeeded(src string, delimiter byte) string {
+// appendQuotedArrayElement appends src to buf as a quoted array element. It produces the same bytes as
+// quoteArrayElement without allocating intermediate strings.
+func appendQuotedArrayElement(buf []byte, src string) []byte {
+	buf = append(buf, '"')
+	start := 0
+	for i := 0; i < len(src); i++ {
+		if c := src[i]; c == '"' || c == '\\' {
+			buf = append(buf, src[start:i]...)
+			buf = append(buf, '\\')
+			start = i
+		}
+	}
+	buf = append(buf, src[start:]...)
+	return append(buf, '"')
+}
+
+func arrayElementNeedsQuotes(src string, delimiter byte) bool {
 	if delimiter == 0 {
 		delimiter = ','
 	}
 
-	if src == "" || (len(src) == 4 && strings.EqualFold(src, "null")) || strings.ContainsAny(src, " \t\n\r\v\f") || strings.ContainsAny(src, `{},"\`) || strings.ContainsRune(src, rune(delimiter)) {
-		return quoteArrayElement(src)
-	}
-	return src
+	return src == "" || (len(src) == 4 && strings.EqualFold(src, "null")) || strings.ContainsAny(src, " \t\n\r\v\f") || strings.ContainsAny(src, `{},"\`) || strings.ContainsRune(src, rune(delimiter))
 }
 
 // Array represents a PostgreSQL array for T. It implements the [ArrayGetter] and [ArraySetter] interfaces. It preserves
