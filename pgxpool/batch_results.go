@@ -59,6 +59,7 @@ func (br *poolBatchResults) destroyConn() {
 	if br.tx != nil {
 		c = br.tx.c
 		br.tx.c = nil
+		br.tx.closed = true
 	}
 	br.c = nil
 	if c == nil {

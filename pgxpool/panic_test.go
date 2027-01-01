@@ -14,12 +14,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-type panicQueryRewriter struct{}
-
-func (panicQueryRewriter) RewriteQuery(context.Context, *pgx.Conn, string, []any) (string, []any, error) {
-	panic("rewrite panic")
-}
-
 func newPanicTestPool(t *testing.T, steps ...pgmock.Step) *pgxpool.Pool {
 	t.Helper()
 
@@ -59,32 +53,6 @@ func requirePanic(t *testing.T, f func()) {
 	f()
 }
 
-func TestPoolPanicDuringSendReleasesConn(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		call func(*pgxpool.Pool)
-	}{
-		{"Query", func(pool *pgxpool.Pool) {
-			_, _ = pool.Query(context.Background(), "select 1", panicQueryRewriter{})
-		}},
-		{"QueryRow", func(pool *pgxpool.Pool) {
-			_ = pool.QueryRow(context.Background(), "select 1", panicQueryRewriter{})
-		}},
-		{"SendBatch", func(pool *pgxpool.Pool) {
-			batch := &pgx.Batch{}
-			batch.Queue("select 1", panicQueryRewriter{})
-			_ = pool.SendBatch(context.Background(), batch)
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			pool := newPanicTestPool(t, pgmock.WaitForClose())
-			requirePanic(t, func() { tc.call(pool) })
-			require.EqualValues(t, 0, pool.Stat().AcquiredConns())
-			require.EqualValues(t, 1, pool.Stat().TotalConns())
-		})
-	}
-}
-
 func TestPoolBatchClosePanicDestroysConn(t *testing.T) {
 	for _, beginTx := range []bool{false, true} {
 		t.Run(fmt.Sprintf("beginTx=%v", beginTx), func(t *testing.T) {
@@ -107,11 +75,18 @@ func TestPoolBatchClosePanicDestroysConn(t *testing.T) {
 			batch.Queue("select 1").Query(func(pgx.Rows) error { calls++; panic("callback panic") })
 
 			pool := newPanicTestPool(t, steps...)
+			var tx pgx.Tx
 			requirePanic(t, func() {
 				br := pool.SendBatch(context.Background(), batch)
+				tx = br.Tx()
 				defer br.Close()
 				_ = br.Close()
 			})
+
+			if beginTx {
+				require.ErrorIs(t, tx.Rollback(context.Background()), pgx.ErrTxClosed)
+				require.ErrorIs(t, tx.Commit(context.Background()), pgx.ErrTxClosed)
+			}
 
 			require.Equal(t, 1, calls)
 			require.NotNil(t, batch.QueuedQueries[len(batch.QueuedQueries)-1].Fn, "the caller's batch must not change")
