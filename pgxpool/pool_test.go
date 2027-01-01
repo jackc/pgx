@@ -1916,9 +1916,8 @@ func TestNewWithConfigRejectsInvalidPoolSize(t *testing.T) {
 		name   string
 		mutate func(*pgxpool.Config)
 	}{
-		{"negative min conns", func(c *pgxpool.Config) { c.MinConns = -1; c.MinIdleConns = -1 }},
-		{"min conns above max", func(c *pgxpool.Config) { c.MaxConns = 1; c.MinConns = 2 }},
-		{"min idle conns above max", func(c *pgxpool.Config) { c.MaxConns = 1; c.MinIdleConns = 2 }},
+		{"negative min conns", func(c *pgxpool.Config) { c.MinConns = -1 }},
+		{"negative min idle conns", func(c *pgxpool.Config) { c.MinIdleConns = -1 }},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -1934,4 +1933,20 @@ func TestNewWithConfigRejectsInvalidPoolSize(t *testing.T) {
 			require.ErrorContains(t, err, "invalid pool size")
 		})
 	}
+}
+
+// Minimums above MaxConns remain accepted for compatibility: MaxConns may be
+// the CPU-dependent default, and the pool is simply capped at MaxConns.
+func TestNewWithConfigAcceptsMinimumsAboveMaxConns(t *testing.T) {
+	t.Parallel()
+
+	config, err := pgxpool.ParseConfig("host=127.0.0.1 port=1 user=x dbname=x")
+	require.NoError(t, err)
+	config.MaxConns = 1
+	config.MinConns = 2
+	config.MinIdleConns = 2
+
+	pool, err := pgxpool.NewWithConfig(context.Background(), config)
+	require.NoError(t, err)
+	pool.Close()
 }
