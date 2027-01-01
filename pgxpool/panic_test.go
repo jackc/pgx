@@ -41,7 +41,20 @@ func newPanicTestPool(t *testing.T, mode pgx.QueryExecMode, steps ...pgmock.Step
 
 	pool, err := pgxpool.NewWithConfig(context.Background(), config)
 	require.NoError(t, err)
-	t.Cleanup(pool.Close)
+	t.Cleanup(func() {
+		// pool.Close waits for acquired connections. Bound it so a regression that leaks one fails this test
+		// clearly instead of hanging until the test timeout.
+		done := make(chan struct{})
+		go func() {
+			pool.Close()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Errorf("pool.Close timed out: a connection was leaked")
+		}
+	})
 	return pool
 }
 
