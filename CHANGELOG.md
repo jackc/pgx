@@ -1,3 +1,17 @@
+# Unreleased
+
+## Performance Improvements
+
+* pgtype: reduce CPU and allocations when scanning and encoding text-format arrays. Invalid UTF-8 bytes in array
+  elements are now preserved instead of being replaced with U+FFFD (Aurelien Pillevesse)
+
+## Bug Fixes
+
+* `Conn.WaitForNotification` no longer retains consumed notifications, payloads included, in the backing array of
+  its notification queue (Aurelien Pillevesse)
+* stmtcache: release oversized invalidated statement buffers, so evicted statement descriptions are no longer
+  retained for the life of a pooled connection (Aurelien Pillevesse)
+
 # 5.14.1 (December 26, 2026)
 
 This release fixes a security vulnerability in the non-default simple protocol. Affected applications should upgrade to
