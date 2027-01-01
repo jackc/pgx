@@ -1,15 +1,13 @@
 package pgxpool
 
 import (
-	"context"
 	"errors"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
-var errBatchAborted = errors.New("batch aborted: connection closed after panic")
+var errBatchAborted = errors.New("batch aborted after panic")
 
 type poolBatchResults struct {
 	br      pgx.BatchResults
@@ -19,14 +17,23 @@ type poolBatchResults struct {
 }
 
 func (br *poolBatchResults) Exec() (pgconn.CommandTag, error) {
+	if br.aborted {
+		return pgconn.CommandTag{}, errBatchAborted
+	}
 	return br.br.Exec()
 }
 
 func (br *poolBatchResults) Query() (pgx.Rows, error) {
+	if br.aborted {
+		return errRows{err: errBatchAborted}, errBatchAborted
+	}
 	return br.br.Query()
 }
 
 func (br *poolBatchResults) QueryRow() pgx.Row {
+	if br.aborted {
+		return errRow{err: errBatchAborted}
+	}
 	return br.br.QueryRow()
 }
 
@@ -40,7 +47,7 @@ func (br *poolBatchResults) Close() error {
 	defer func() {
 		if panicked {
 			br.aborted = true
-			br.destroyConn()
+			br.releaseConn()
 		} else if br.c != nil {
 			br.c.Release()
 			br.c = nil
@@ -52,9 +59,11 @@ func (br *poolBatchResults) Close() error {
 	return err
 }
 
-// destroyConn closes the connection and returns it to the pool, which destroys it. The batch is not drained and any
-// open transaction is rolled back by the server when it sees the disconnection.
-func (br *poolBatchResults) destroyConn() {
+// releaseConn returns the connection to the pool after a callback panic. Release destroys a connection that is
+// busy, in a transaction, or closed, which is the state an undrained batch or an open batch transaction leaves
+// behind, so the server rolls it back on disconnection. The batch transaction is marked closed first so a
+// deferred Rollback cannot touch a connection that may already have been destroyed or reused.
+func (br *poolBatchResults) releaseConn() {
 	c := br.c
 	if br.tx != nil {
 		c = br.tx.c
@@ -62,15 +71,9 @@ func (br *poolBatchResults) destroyConn() {
 		br.tx.closed = true
 	}
 	br.c = nil
-	if c == nil {
-		return
+	if c != nil {
+		c.Release()
 	}
-	defer c.Release()
-
-	// The context must not be context.Background: only then does Close stop a context watch still in progress.
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_ = c.Conn().Close(ctx)
 }
 
 func (br *poolBatchResults) Tx() pgx.Tx {
