@@ -907,6 +907,93 @@ func TestPoolBackgroundChecksMinIdleConns(t *testing.T) {
 	})
 }
 
+func TestPoolBackgroundChecksLifetimeBeforeIdle(t *testing.T) {
+	testCases := []struct {
+		name            string
+		minConns        int32
+		minIdleConns    int32
+		releaseOldFirst bool
+	}{
+		{name: "min_idle_conns_old_released_first", minIdleConns: 1, releaseOldFirst: true},
+		{name: "min_idle_conns_new_released_first", minIdleConns: 1, releaseOldFirst: false},
+		{name: "min_conns_old_released_first", minConns: 1, releaseOldFirst: true},
+		{name: "min_conns_new_released_first", minConns: 1, releaseOldFirst: false},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := context.Background()
+				config, err := pgxpool.ParseConfig("host=127.0.0.1 sslmode=disable")
+				require.NoError(t, err)
+				config.MinConns = tc.minConns
+				config.MinIdleConns = tc.minIdleConns
+				config.HealthCheckPeriod = 10 * time.Second
+				config.MaxConnIdleTime = 2 * time.Second
+				config.MaxConnLifetime = 8 * time.Second
+				config.ConnConfig.DialFunc = func(context.Context, string, string) (net.Conn, error) {
+					client, server := net.Pipe()
+					go func() {
+						defer server.Close()
+						backend := pgproto3.NewBackend(server, server)
+						script := pgmock.Script{Steps: pgmock.AcceptUnauthenticatedConnRequestSteps()}
+						if err := script.Run(backend); err != nil {
+							return
+						}
+						for {
+							msg, err := backend.Receive()
+							if err != nil {
+								return
+							}
+							switch msg.(type) {
+							case *pgproto3.Query:
+								backend.Send(&pgproto3.EmptyQueryResponse{})
+								backend.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
+								if err := backend.Flush(); err != nil {
+									return
+								}
+							case *pgproto3.Terminate:
+								return
+							}
+						}
+					}()
+					return client, nil
+				}
+
+				pool, err := pgxpool.NewWithConfig(ctx, config)
+				require.NoError(t, err)
+				defer pool.Close()
+				synctest.Wait()
+
+				// Create a second, younger connection at t=5s so at the t=10s health check
+				// the first connection is lifetime-expired while the second is only past MaxConnIdleTime.
+				time.Sleep(5 * time.Second)
+				oldConn, err := pool.Acquire(ctx)
+				require.NoError(t, err)
+				newConn, err := pool.Acquire(ctx)
+				require.NoError(t, err)
+				if tc.releaseOldFirst {
+					oldConn.Release()
+					newConn.Release()
+				} else {
+					newConn.Release()
+					oldConn.Release()
+				}
+
+				// Advance past the t=10s health check and the 500ms post-destroy settle wait.
+				time.Sleep(6 * time.Second)
+				synctest.Wait()
+
+				stats := pool.Stat()
+				require.EqualValues(t, 1, stats.IdleConns())
+				require.EqualValues(t, 1, stats.MaxLifetimeDestroyCount())
+				require.EqualValues(t, 0, stats.MaxIdleDestroyCount())
+				require.EqualValues(t, 2, stats.NewConnsCount())
+			})
+		})
+	}
+}
+
 func TestPoolBackgroundChecksMinConns(t *testing.T) {
 	t.Parallel()
 
