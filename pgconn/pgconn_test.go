@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -3016,6 +3017,62 @@ func TestConnCopyFromConnectionTerminated(t *testing.T) {
 
 	err = <-errChan
 	require.NoError(t, err)
+}
+
+// https://github.com/jackc/pgx/issues/2793
+func TestConnCopyFromWaitsForReaderOnError(t *testing.T) {
+	for _, failure := range []string{"FATAL", "EOF", "cancel"} {
+		t.Run(failure, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				config, err := pgconn.ParseConfig("host=127.0.0.1 sslmode=disable")
+				require.NoError(t, err)
+				client, server := net.Pipe()
+				defer server.Close()
+				pgConn, err := pgconn.Construct(&pgconn.HijackedConn{Conn: client, Config: config})
+				require.NoError(t, err)
+
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				r, w := io.Pipe()
+				defer w.Close()
+				result := make(chan error, 1)
+				go func() {
+					_, err := pgConn.CopyFrom(ctx, r, "COPY t FROM STDIN")
+					result <- err
+				}()
+
+				backend := pgproto3.NewBackend(server, server)
+				_, err = backend.Receive()
+				require.NoError(t, err)
+				synctest.Wait() // Let the copy goroutine block in r.Read.
+
+				switch failure {
+				case "FATAL":
+					backend.Send(&pgproto3.ErrorResponse{Severity: "FATAL", Code: "57P01"})
+					require.NoError(t, backend.Flush())
+				case "EOF":
+					require.NoError(t, server.Close())
+				case "cancel":
+					cancel()
+				}
+
+				synctest.Wait()
+				require.Empty(t, result, "CopyFrom returned while Read was blocked")
+				require.NoError(t, w.Close())
+				err = <-result
+				switch failure {
+				case "FATAL":
+					var pgErr *pgconn.PgError
+					require.ErrorAs(t, err, &pgErr)
+					assert.Equal(t, "57P01", pgErr.Code)
+				case "EOF":
+					assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
+				case "cancel":
+					assert.ErrorIs(t, err, context.Canceled)
+				}
+			})
+		})
+	}
 }
 
 func TestConnCopyFromGzipReader(t *testing.T) {

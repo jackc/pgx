@@ -1670,8 +1670,9 @@ func (pgConn *PgConn) CopyTo(ctx context.Context, w io.Writer, sql string) (Comm
 
 // CopyFrom executes the copy command sql and copies all of r to the PostgreSQL server.
 //
-// Note: context cancellation will only interrupt operations on the underlying PostgreSQL network connection. Reads on r
-// could still block.
+// CopyFrom waits for any in-progress read from r to finish before returning, even on error. Context cancellation
+// interrupts operations on the PostgreSQL connection only. If reads from r can block, the caller must arrange to
+// unblock them.
 func (pgConn *PgConn) CopyFrom(ctx context.Context, r io.Reader, sql string) (CommandTag, error) {
 	if err := pgConn.lock(); err != nil {
 		return CommandTag{}, err
@@ -1735,6 +1736,12 @@ func (pgConn *PgConn) CopyFrom(ctx context.Context, r io.Reader, sql string) (Co
 		}
 	})
 
+	// The copy goroutine must finish before we write to the connection or return control of r to the caller.
+	stopCopy := func() {
+		close(abortCopyChan)
+		wg.Wait()
+	}
+
 	var pgErr error
 	var copyErr error
 	for copyErr == nil && pgErr == nil {
@@ -1748,14 +1755,18 @@ func (pgConn *PgConn) CopyFrom(ctx context.Context, r io.Reader, sql string) (Co
 				pgConn.status = connStatusClosed
 				pgConn.conn.Close()
 				close(pgConn.cleanupDone)
-				return CommandTag{}, normalizeTimeoutError(ctx, err)
+				// Classify the error before waiting. ctx may be canceled while the reader is blocked, which would misreport
+				// a network timeout as a context cancellation.
+				err = normalizeTimeoutError(ctx, err)
+				stopCopy()
+				return CommandTag{}, err
 			}
 			// peekMessage never returns err in the bufferingReceive mode - it only forwards the bufferingReceive variables.
 			// Therefore, the only case for receiveMessage to return err is during handling of the ErrorResponse message type
 			// and using pgOnError handler to determine the connection is no longer valid (and thus closing the conn).
 			msg, serverError := pgConn.receiveMessage()
 			if serverError != nil {
-				close(abortCopyChan)
+				stopCopy()
 				return CommandTag{}, serverError
 			}
 
@@ -1767,9 +1778,7 @@ func (pgConn *PgConn) CopyFrom(ctx context.Context, r io.Reader, sql string) (Co
 			}
 		}
 	}
-	close(abortCopyChan)
-	// Make sure io goroutine finishes before writing.
-	wg.Wait()
+	stopCopy()
 
 	if copyErr == io.EOF || pgErr != nil {
 		pgConn.frontend.Send(&pgproto3.CopyDone{})
