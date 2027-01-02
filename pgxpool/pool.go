@@ -580,27 +580,37 @@ func (p *Pool) checkHealth() {
 // checkConnsHealth checks all idle connections and returns true if any were destroyed.
 func (p *Pool) checkConnsHealth() bool {
 	var destroyed bool
-	totalConns := p.Stat().TotalConns()
 	resources := p.p.AcquireAllIdle()
+	totalConns := p.Stat().TotalConns()
 	idleConns := int32(len(resources))
+
+	remaining := resources[:0]
 	for _, res := range resources {
-		switch {
 		// Lifetime expiry can take the pool below either minimum.
-		case p.isExpired(res) && totalConns >= p.minConns:
+		if p.isExpired(res) && totalConns >= p.minConns {
 			p.lifetimeDestroyCount.Add(1)
-		case totalConns > p.minConns && idleConns > p.minIdleConns && res.IdleDuration() > p.maxConnIdleTime:
-			p.idleDestroyCount.Add(1)
-		default:
-			res.ReleaseUnused()
+			res.Destroy()
+			destroyed = true
+			// Destroy is asynchronous, so track both counts locally.
+			totalConns--
+			idleConns--
 			continue
 		}
-
-		res.Destroy()
-		destroyed = true
-		// Destroy is asynchronous, so track both counts locally.
-		totalConns--
-		idleConns--
+		remaining = append(remaining, res)
 	}
+
+	for _, res := range remaining {
+		if totalConns > p.minConns && idleConns > p.minIdleConns && res.IdleDuration() > p.maxConnIdleTime {
+			p.idleDestroyCount.Add(1)
+			res.Destroy()
+			destroyed = true
+			totalConns--
+			idleConns--
+			continue
+		}
+		res.ReleaseUnused()
+	}
+
 	return destroyed
 }
 
