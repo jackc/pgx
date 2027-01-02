@@ -723,9 +723,18 @@ func (w byteSliceWrapper) UUIDValue() (UUID, error) {
 		return UUID{}, nil
 	}
 
-	uuid := UUID{Valid: true}
-	copy(uuid.Bytes[:], w)
-	return uuid, nil
+	switch len(w) {
+	case 16:
+		return UUID{Bytes: [16]byte(w), Valid: true}, nil
+	case 32, 36:
+		b, err := parseUUID(w)
+		if err != nil {
+			return UUID{}, err
+		}
+		return UUID{Bytes: b, Valid: true}, nil
+	default:
+		return UUID{}, fmt.Errorf("invalid length for UUID: %d", len(w))
+	}
 }
 
 // structWrapper implements CompositeIndexGetter for a struct.

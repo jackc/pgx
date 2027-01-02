@@ -47,6 +47,17 @@ func TestUUIDCodec(t *testing.T) {
 
 	pgxtest.RunValueRoundTripTests(context.Background(), t, defaultConnTestRunner, pgxtest.KnownOIDQueryExecModes, "uuid", []pgxtest.ValueRoundTripTest{
 		{
+			Param:  []byte("00010203-0405-0607-0809-0a0b0c0d0e0f"),
+			Result: new(string),
+			Test:   isExpectedEq("00010203-0405-0607-0809-0a0b0c0d0e0f"),
+		},
+		{
+			// Braces require the query to fall back to text format.
+			Param:  []byte("{00010203-0405-0607-0809-0a0b0c0d0e0f}"),
+			Result: new(string),
+			Test:   isExpectedEq("00010203-0405-0607-0809-0a0b0c0d0e0f"),
+		},
+		{
 			Param:  [16]byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},
 			Result: new(pgtype.UUID),
 			Test:   isExpectedEq(pgtype.UUID{Bytes: [16]byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, Valid: true}),
@@ -67,6 +78,37 @@ func TestUUIDCodec(t *testing.T) {
 			Test:   isExpectedEq(pgtype.UUID{Bytes: [16]byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, Valid: true}),
 		},
 	})
+}
+
+// https://github.com/jackc/pgx/issues/2796
+func TestUUIDEncodeByteSlice(t *testing.T) {
+	m := pgtype.NewMap()
+	raw := []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
+
+	// A UUID scanned into []byte in text format must round-trip as a binary parameter.
+	var text []byte
+	require.NoError(t, m.Scan(pgtype.UUIDOID, pgtype.TextFormatCode, []byte("00010203-0405-0607-0809-0a0b0c0d0e0f"), &text))
+
+	for _, src := range [][]byte{raw, text, []byte("000102030405060708090a0b0c0d0e0f")} {
+		buf, err := m.Encode(pgtype.UUIDOID, pgtype.BinaryFormatCode, src, nil)
+		require.NoError(t, err)
+		require.Equal(t, raw, buf)
+	}
+
+	for _, n := range []int{0, 15, 17} {
+		_, err := m.Encode(pgtype.UUIDOID, pgtype.BinaryFormatCode, make([]byte, n), nil)
+		require.ErrorContains(t, err, fmt.Sprintf("invalid length for UUID: %d", n))
+	}
+
+	_, err := m.Encode(pgtype.UUIDOID, pgtype.BinaryFormatCode, []byte("00010203-0405-0607-0809-0a0b0c0d0e0z"), nil)
+	require.Error(t, err)
+
+	zero := make([]byte, 16)
+	buf, err := m.Encode(pgtype.UUIDArrayOID, pgtype.BinaryFormatCode, [][]byte{zero, text, nil}, nil)
+	require.NoError(t, err)
+	var got [][]byte
+	require.NoError(t, m.Scan(pgtype.UUIDArrayOID, pgtype.BinaryFormatCode, buf, &got))
+	require.Equal(t, [][]byte{zero, raw, nil}, got)
 }
 
 func TestUUID_String(t *testing.T) {
