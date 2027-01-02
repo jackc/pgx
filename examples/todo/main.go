@@ -71,7 +71,11 @@ func main() {
 }
 
 func listTasks() error {
-	rows, _ := conn.Query(context.Background(), "select * from tasks")
+	rows, err := conn.Query(context.Background(), "select * from tasks")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
 
 	for rows.Next() {
 		var id int32
