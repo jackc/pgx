@@ -603,23 +603,32 @@ func TestTraceCopyFrom(t *testing.T) {
 		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
 
-		traceCopyFromStartCalled := false
+		tableName := pgx.Identifier{"trace_copy_from"}
+		var startCount, endCount int
+		var endData pgx.TraceCopyFromEndData
 		tracer.traceCopyFromStart = func(ctx context.Context, conn *pgx.Conn, data pgx.TraceCopyFromStartData) context.Context {
-			traceCopyFromStartCalled = true
-			require.Equal(t, pgx.Identifier{"foo"}, data.TableName)
+			startCount++
+			require.Equal(t, tableName, data.TableName)
 			require.Equal(t, []string{"a"}, data.ColumnNames)
 			return context.WithValue(ctx, ctxKey("fromTraceCopyFromStart"), "foo")
 		}
 
-		traceCopyFromEndCalled := false
 		tracer.traceCopyFromEnd = func(ctx context.Context, conn *pgx.Conn, data pgx.TraceCopyFromEndData) {
-			traceCopyFromEndCalled = true
+			endCount++
 			require.Equal(t, "foo", ctx.Value(ctxKey("fromTraceCopyFromStart")))
-			require.Equal(t, `COPY 2`, data.CommandTag.String())
-			require.NoError(t, data.Err)
+			endData = data
 		}
 
-		_, err := conn.Exec(ctx, `create temporary table foo(a int4)`)
+		// Describing the statement fails before COPY starts.
+		copyCount, err := conn.CopyFrom(ctx, tableName, []string{"a"}, pgx.CopyFromRows(nil))
+		require.ErrorContains(t, err, "statement description failed")
+		require.Zero(t, copyCount)
+		require.Equal(t, 1, startCount)
+		require.Equal(t, 1, endCount)
+		require.Zero(t, endData.CommandTag)
+		require.Same(t, err, endData.Err)
+
+		_, err = conn.Exec(ctx, `create temporary table trace_copy_from(a int4)`)
 		require.NoError(t, err)
 
 		inputRows := [][]any{
@@ -627,11 +636,13 @@ func TestTraceCopyFrom(t *testing.T) {
 			{nil},
 		}
 
-		copyCount, err := conn.CopyFrom(ctx, pgx.Identifier{"foo"}, []string{"a"}, pgx.CopyFromRows(inputRows))
+		copyCount, err = conn.CopyFrom(ctx, tableName, []string{"a"}, pgx.CopyFromRows(inputRows))
 		require.NoError(t, err)
 		require.EqualValues(t, len(inputRows), copyCount)
-		require.True(t, traceCopyFromStartCalled)
-		require.True(t, traceCopyFromEndCalled)
+		require.Equal(t, 2, startCount)
+		require.Equal(t, 2, endCount)
+		require.Equal(t, `COPY 2`, endData.CommandTag.String())
+		require.NoError(t, endData.Err)
 	})
 }
 

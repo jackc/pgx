@@ -115,12 +115,19 @@ type copyFrom struct {
 	mode          QueryExecMode
 }
 
-func (ct *copyFrom) run(ctx context.Context) (int64, error) {
-	if ct.conn.copyFromTracer != nil {
-		ctx = ct.conn.copyFromTracer.TraceCopyFromStart(ctx, ct.conn, TraceCopyFromStartData{
+func (ct *copyFrom) run(ctx context.Context) (rowsAffected int64, err error) {
+	var commandTag pgconn.CommandTag
+	if tracer := ct.conn.copyFromTracer; tracer != nil {
+		ctx = tracer.TraceCopyFromStart(ctx, ct.conn, TraceCopyFromStartData{
 			TableName:   ct.tableName,
 			ColumnNames: ct.columnNames,
 		})
+		defer func() {
+			tracer.TraceCopyFromEnd(ctx, ct.conn, TraceCopyFromEndData{
+				CommandTag: commandTag,
+				Err:        err,
+			})
+		}()
 	}
 
 	quotedTableName := ct.tableName.Sanitize()
@@ -145,7 +152,6 @@ func (ct *copyFrom) run(ctx context.Context) (int64, error) {
 		ct.mode = QueryExecModeDescribeExec
 		fallthrough
 	case QueryExecModeCacheStatement, QueryExecModeCacheDescribe, QueryExecModeDescribeExec:
-		var err error
 		sd, err = ct.conn.getStatementDescription(
 			ctx,
 			ct.mode,
@@ -199,17 +205,10 @@ func (ct *copyFrom) run(ctx context.Context) (int64, error) {
 		w.Close()
 	}()
 
-	commandTag, err := ct.conn.pgConn.CopyFrom(ctx, r, fmt.Sprintf("copy %s ( %s ) from stdin binary;", quotedTableName, quotedColumnNames))
+	commandTag, err = ct.conn.pgConn.CopyFrom(ctx, r, fmt.Sprintf("copy %s ( %s ) from stdin binary;", quotedTableName, quotedColumnNames))
 
 	r.Close()
 	<-doneChan
-
-	if ct.conn.copyFromTracer != nil {
-		ct.conn.copyFromTracer.TraceCopyFromEnd(ctx, ct.conn, TraceCopyFromEndData{
-			CommandTag: commandTag,
-			Err:        err,
-		})
-	}
 
 	return commandTag.RowsAffected(), err
 }
