@@ -272,6 +272,13 @@ func NewWithConfig(ctx context.Context, config *Config) (*Pool, error) {
 		return nil, errors.New("HealthCheckPeriod must be greater than 0")
 	}
 
+	// As in New2, reject negative minimums. Minimums above MaxConns are not
+	// rejected: MaxConns may be the CPU-dependent default, and such
+	// configurations previously worked with the pool capped at MaxConns.
+	if config.MinConns < 0 || config.MinIdleConns < 0 {
+		return nil, errors.New("invalid pool size")
+	}
+
 	beforeConnect := config.BeforeConnect
 	factory := func(ctx context.Context) (*pgx.Conn, error) {
 		connConfig := config.ConnConfig.Copy()
