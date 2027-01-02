@@ -3232,6 +3232,390 @@ func TestConnCopyFromDataWriteAfterErrorAndReturn(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+type copyFromRaceReader struct {
+	buf             *bytes.Buffer
+	chunkSize       int
+	calls           int
+	secondReadDelay time.Duration
+	onSecondRead    func()
+	returned        *atomic.Bool
+	postReturnReads *atomic.Int32
+}
+
+func (r *copyFromRaceReader) Read(p []byte) (int, error) {
+	if r.returned != nil && r.returned.Load() {
+		r.postReturnReads.Add(1)
+	}
+	r.calls++
+	if r.calls == 2 {
+		if r.onSecondRead != nil {
+			r.onSecondRead()
+		}
+		if r.secondReadDelay > 0 {
+			time.Sleep(r.secondReadDelay)
+		}
+	}
+	if r.returned != nil && r.returned.Load() {
+		r.postReturnReads.Add(1)
+	}
+	if len(p) > r.chunkSize {
+		p = p[:r.chunkSize]
+	}
+	return r.buf.Read(p)
+}
+
+// https://github.com/jackc/pgx/issues/2793
+func TestConnCopyFromWaitsForReaderOnError(t *testing.T) {
+	t.Parallel()
+
+	connectMockTCP := func(t *testing.T, serve func(net.Conn, *pgproto3.Backend)) (*pgconn.PgConn, <-chan struct{}) {
+		t.Helper()
+
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = ln.Close() })
+
+		serverDone := make(chan struct{})
+		go func() {
+			defer close(serverDone)
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+
+			be := pgproto3.NewBackend(conn, conn)
+			if err := (&pgmock.Script{Steps: pgmock.AcceptUnauthenticatedConnRequestSteps()}).Run(be); err != nil {
+				return
+			}
+			serve(conn, be)
+		}()
+
+		host, port, err := net.SplitHostPort(ln.Addr().String())
+		require.NoError(t, err)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		pgConn, err := pgconn.Connect(ctx, fmt.Sprintf("sslmode=disable host=%s port=%s", host, port))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = pgConn.Close(context.Background()) })
+		return pgConn, serverDone
+	}
+
+	t.Run("fatal error waits before caller reuses buffer", func(t *testing.T) {
+		t.Parallel()
+
+		secondReadEntered := make(chan struct{})
+		pgConn, serverDone := connectMockTCP(t, func(_ net.Conn, be *pgproto3.Backend) {
+			msg, err := be.Receive()
+			if err != nil {
+				return
+			}
+			if _, ok := msg.(*pgproto3.Query); !ok {
+				return
+			}
+			be.Send(&pgproto3.CopyInResponse{OverallFormat: 0, ColumnFormatCodes: []uint16{0}})
+			if err := be.Flush(); err != nil {
+				return
+			}
+			if _, err := be.Receive(); err != nil {
+				return
+			}
+			<-secondReadEntered
+			be.Send(&pgproto3.ErrorResponse{
+				Severity: "FATAL",
+				Code:     "57P01",
+				Message:  "terminating connection due to administrator command",
+			})
+			_ = be.Flush()
+		})
+
+		buf := bytes.NewBufferString(strings.Repeat("row\n", 16))
+		var returned atomic.Bool
+		var postReturnReads atomic.Int32
+		reader := &copyFromRaceReader{
+			buf:             buf,
+			chunkSize:       4,
+			secondReadDelay: 25 * time.Millisecond,
+			onSecondRead:    func() { close(secondReadEntered) },
+			returned:        &returned,
+			postReturnReads: &postReturnReads,
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, err := pgConn.CopyFrom(ctx, reader, "COPY t FROM STDIN")
+		returned.Store(true)
+		// Immediately mutating the caller-owned buffer detects a still-running reader goroutine under -race.
+		buf.Reset()
+
+		var pgErr *pgconn.PgError
+		require.ErrorAs(t, err, &pgErr)
+		require.Equal(t, "57P01", pgErr.Code)
+		require.True(t, pgConn.IsClosed())
+		select {
+		case <-pgConn.CleanupDone():
+		case <-time.After(time.Second):
+			t.Fatal("connection cleanup timed out")
+		}
+		<-serverDone
+		require.Zero(t, postReturnReads.Load())
+	})
+
+	t.Run("server EOF waits for reader goroutine", func(t *testing.T) {
+		t.Parallel()
+
+		secondReadEntered := make(chan struct{})
+		pgConn, serverDone := connectMockTCP(t, func(conn net.Conn, be *pgproto3.Backend) {
+			msg, err := be.Receive()
+			if err != nil {
+				return
+			}
+			if _, ok := msg.(*pgproto3.Query); !ok {
+				return
+			}
+			be.Send(&pgproto3.CopyInResponse{OverallFormat: 0, ColumnFormatCodes: []uint16{0}})
+			if err := be.Flush(); err != nil {
+				return
+			}
+			if _, err := be.Receive(); err != nil {
+				return
+			}
+			<-secondReadEntered
+			_ = conn.Close()
+		})
+
+		buf := bytes.NewBufferString(strings.Repeat("row\n", 16))
+		var returned atomic.Bool
+		var postReturnReads atomic.Int32
+		reader := &copyFromRaceReader{
+			buf:             buf,
+			chunkSize:       4,
+			secondReadDelay: 25 * time.Millisecond,
+			onSecondRead:    func() { close(secondReadEntered) },
+			returned:        &returned,
+			postReturnReads: &postReturnReads,
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, err := pgConn.CopyFrom(ctx, reader, "COPY t FROM STDIN")
+		returned.Store(true)
+		buf.Reset()
+
+		require.Error(t, err)
+		require.True(t, pgConn.IsClosed())
+		select {
+		case <-pgConn.CleanupDone():
+		case <-time.After(time.Second):
+			t.Fatal("connection cleanup timed out")
+		}
+		<-serverDone
+		time.Sleep(40 * time.Millisecond)
+		require.Zero(t, postReturnReads.Load())
+	})
+
+	t.Run("context cancel waits for reader goroutine", func(t *testing.T) {
+		t.Parallel()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		pgConn, serverDone := connectMockTCP(t, func(_ net.Conn, be *pgproto3.Backend) {
+			msg, err := be.Receive()
+			if err != nil {
+				return
+			}
+			if _, ok := msg.(*pgproto3.Query); !ok {
+				return
+			}
+			be.Send(&pgproto3.CopyInResponse{OverallFormat: 0, ColumnFormatCodes: []uint16{0}})
+			if err := be.Flush(); err != nil {
+				return
+			}
+			for {
+				if _, err := be.Receive(); err != nil {
+					return
+				}
+			}
+		})
+
+		buf := bytes.NewBufferString(strings.Repeat("row\n", 16))
+		var returned atomic.Bool
+		var postReturnReads atomic.Int32
+		reader := &copyFromRaceReader{
+			buf:             buf,
+			chunkSize:       4,
+			secondReadDelay: 25 * time.Millisecond,
+			onSecondRead:    cancel,
+			returned:        &returned,
+			postReturnReads: &postReturnReads,
+		}
+
+		_, err := pgConn.CopyFrom(ctx, reader, "COPY t FROM STDIN")
+		returned.Store(true)
+		buf.Reset()
+
+		require.ErrorIs(t, err, context.Canceled)
+		require.True(t, pgConn.IsClosed())
+		select {
+		case <-pgConn.CleanupDone():
+		case <-time.After(time.Second):
+			t.Fatal("connection cleanup timed out")
+		}
+		<-serverDone
+		require.Zero(t, postReturnReads.Load())
+	})
+
+	t.Run("fatal error while write blocked does not deadlock", func(t *testing.T) {
+		t.Parallel()
+
+		client, server := net.Pipe()
+		defer client.Close()
+		defer server.Close()
+
+		secondChunkRead := make(chan struct{})
+		releaseServer := make(chan struct{})
+		serverDone := make(chan struct{})
+		go func() {
+			defer close(serverDone)
+			defer server.Close()
+
+			be := pgproto3.NewBackend(server, server)
+			if err := (&pgmock.Script{Steps: pgmock.AcceptUnauthenticatedConnRequestSteps()}).Run(be); err != nil {
+				return
+			}
+			if _, err := be.Receive(); err != nil {
+				return
+			}
+			be.Send(&pgproto3.CopyInResponse{OverallFormat: 0, ColumnFormatCodes: []uint16{0}})
+			if err := be.Flush(); err != nil {
+				return
+			}
+			// Receive the first CopyData chunk, then stop reading so the next client Write blocks on net.Pipe.
+			if _, err := be.Receive(); err != nil {
+				return
+			}
+			<-secondChunkRead
+			time.Sleep(20 * time.Millisecond)
+
+			be.Send(&pgproto3.ErrorResponse{
+				Severity: "FATAL",
+				Code:     "57P01",
+				Message:  "terminating connection due to administrator command",
+			})
+			_ = be.Flush()
+			<-releaseServer
+		}()
+
+		config, err := pgconn.ParseConfig("host=127.0.0.1 sslmode=disable")
+		require.NoError(t, err)
+		config.DialFunc = func(context.Context, string, string) (net.Conn, error) {
+			return client, nil
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		pgConn, err := pgconn.ConnectConfig(ctx, config)
+		require.NoError(t, err)
+
+		buf := bytes.NewBufferString(strings.Repeat("row\n", 16))
+		reader := &copyFromRaceReader{
+			buf:          buf,
+			chunkSize:    4,
+			onSecondRead: func() { close(secondChunkRead) },
+		}
+
+		_, err = pgConn.CopyFrom(ctx, reader, "COPY t FROM STDIN")
+		buf.Reset()
+		close(releaseServer)
+
+		var pgErr *pgconn.PgError
+		require.ErrorAs(t, err, &pgErr)
+		require.Equal(t, "57P01", pgErr.Code)
+		require.True(t, pgConn.IsClosed())
+		<-serverDone
+	})
+
+	t.Run("normal and reader error paths succeed", func(t *testing.T) {
+		t.Parallel()
+
+		pgConn, serverDone := connectMockTCP(t, func(_ net.Conn, be *pgproto3.Backend) {
+			// First COPY succeeds.
+			if _, err := be.Receive(); err != nil {
+				return
+			}
+			be.Send(&pgproto3.CopyInResponse{OverallFormat: 0, ColumnFormatCodes: []uint16{0}})
+			if err := be.Flush(); err != nil {
+				return
+			}
+			for {
+				msg, err := be.Receive()
+				if err != nil {
+					return
+				}
+				if _, ok := msg.(*pgproto3.CopyDone); ok {
+					break
+				}
+			}
+			be.Send(&pgproto3.CommandComplete{CommandTag: []byte("COPY 2")})
+			be.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
+			if err := be.Flush(); err != nil {
+				return
+			}
+
+			// Second COPY aborts with CopyFail from reader error.
+			if _, err := be.Receive(); err != nil {
+				return
+			}
+			be.Send(&pgproto3.CopyInResponse{OverallFormat: 0, ColumnFormatCodes: []uint16{0}})
+			if err := be.Flush(); err != nil {
+				return
+			}
+			for {
+				msg, err := be.Receive()
+				if err != nil {
+					return
+				}
+				if _, ok := msg.(*pgproto3.CopyFail); ok {
+					break
+				}
+			}
+			be.Send(&pgproto3.ErrorResponse{Severity: "ERROR", Code: "57014", Message: "COPY from stdin failed: reader boom"})
+			be.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
+			if err := be.Flush(); err != nil {
+				return
+			}
+			_ = pgmock.WaitForClose().Step(be)
+		})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		ct, err := pgConn.CopyFrom(ctx, strings.NewReader("a\nb\n"), "COPY t FROM STDIN")
+		require.NoError(t, err)
+		require.EqualValues(t, 2, ct.RowsAffected())
+
+		errReader := io.MultiReader(strings.NewReader("a\n"), &failingReader{err: errors.New("reader boom")})
+		_, err = pgConn.CopyFrom(ctx, errReader, "COPY t FROM STDIN")
+		var pgErr *pgconn.PgError
+		require.ErrorAs(t, err, &pgErr)
+		require.Equal(t, "57014", pgErr.Code)
+		require.False(t, pgConn.IsClosed())
+
+		require.NoError(t, pgConn.Close(ctx))
+		<-serverDone
+	})
+}
+
+type failingReader struct {
+	err error
+}
+
+func (r *failingReader) Read([]byte) (int, error) {
+	return 0, r.err
+}
+
 func TestConnEscapeString(t *testing.T) {
 	t.Parallel()
 

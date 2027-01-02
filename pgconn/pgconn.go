@@ -1701,14 +1701,33 @@ func (pgConn *PgConn) CopyFrom(ctx context.Context, r io.Reader, sql string) (Co
 	copyErrChan := make(chan error, 1)
 	signalMessageChan := pgConn.signalMessage()
 	var wg sync.WaitGroup
+	var stopCopyOnce sync.Once
+	stopCopy := func() {
+		stopCopyOnce.Do(func() {
+			close(abortCopyChan)
+			wg.Wait()
+		})
+	}
 	wg.Go(func() {
 		buf := iobufpool.Get(65536)
 		defer iobufpool.Put(buf)
 		(*buf)[0] = 'd'
 
 		for {
+			select {
+			case <-abortCopyChan:
+				return
+			default:
+			}
+
 			n, readErr := r.Read((*buf)[5:cap(*buf)])
 			if n > 0 {
+				select {
+				case <-abortCopyChan:
+					return
+				default:
+				}
+
 				*buf = (*buf)[0 : n+5]
 				pgio.SetInt32((*buf)[1:], int32(n+4))
 
@@ -1726,14 +1745,9 @@ func (pgConn *PgConn) CopyFrom(ctx context.Context, r io.Reader, sql string) (Co
 				copyErrChan <- readErr
 				return
 			}
-
-			select {
-			case <-abortCopyChan:
-				return
-			default:
-			}
 		}
 	})
+	defer stopCopy()
 
 	var pgErr error
 	var copyErr error
@@ -1747,6 +1761,7 @@ func (pgConn *PgConn) CopyFrom(ctx context.Context, r io.Reader, sql string) (Co
 			if err := pgConn.bufferingReceiveErr; err != nil {
 				pgConn.status = connStatusClosed
 				pgConn.conn.Close()
+				stopCopy()
 				close(pgConn.cleanupDone)
 				return CommandTag{}, normalizeTimeoutError(ctx, err)
 			}
@@ -1755,7 +1770,7 @@ func (pgConn *PgConn) CopyFrom(ctx context.Context, r io.Reader, sql string) (Co
 			// and using pgOnError handler to determine the connection is no longer valid (and thus closing the conn).
 			msg, serverError := pgConn.receiveMessage()
 			if serverError != nil {
-				close(abortCopyChan)
+				stopCopy()
 				return CommandTag{}, serverError
 			}
 
@@ -1767,9 +1782,8 @@ func (pgConn *PgConn) CopyFrom(ctx context.Context, r io.Reader, sql string) (Co
 			}
 		}
 	}
-	close(abortCopyChan)
 	// Make sure io goroutine finishes before writing.
-	wg.Wait()
+	stopCopy()
 
 	if copyErr == io.EOF || pgErr != nil {
 		pgConn.frontend.Send(&pgproto3.CopyDone{})
