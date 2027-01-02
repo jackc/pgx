@@ -25,7 +25,8 @@ type Options struct {
 	MaxConnLifetime       *time.Duration
 	MaxConnLifetimeJitter *time.Duration
 	// MaxConnIdleTime defaults to 30 minutes. With zero, each health check
-	// can close any idle connection while the pool is above MinConns.
+	// can close any idle connection not needed to satisfy MinConns or
+	// MinIdleConns.
 	MaxConnIdleTime *time.Duration
 	// HealthCheckPeriod defaults to one minute.
 	HealthCheckPeriod time.Duration

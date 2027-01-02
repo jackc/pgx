@@ -129,7 +129,8 @@ pool, err := pgxpool.New2(ctx, connString, pgxpool.Options{
 
 Zero cache capacities disable the corresponding caches. A zero
 `MaxConnLifetime` disables age-based expiration. A zero `MaxConnIdleTime`
-lets the next health check close idle connections down to `MinConns`.
+lets the next health check close idle connections down to `MinConns` and
+`MinIdleConns`.
 
 **Migrating service files.** The legacy parsers accept execution and pool
 settings in service definitions. Move those settings to the connection string

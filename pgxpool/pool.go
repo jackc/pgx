@@ -180,7 +180,8 @@ type Config struct {
 	// This helps prevent all connections from being closed at the exact same time, starving the pool.
 	MaxConnLifetimeJitter time.Duration
 
-	// MaxConnIdleTime is the duration after which an idle connection will be automatically closed by the health check.
+	// MaxConnIdleTime is the duration after which the health check closes an idle connection
+	// if doing so would leave at least MinConns total connections and MinIdleConns idle connections.
 	// The default is 30 minutes.
 	MaxConnIdleTime time.Duration
 
@@ -576,30 +577,29 @@ func (p *Pool) checkHealth() {
 	}
 }
 
-// checkConnsHealth will check all idle connections, destroy a connection if
-// it's idle or too old, and returns true if any were destroyed
+// checkConnsHealth checks all idle connections and returns true if any were destroyed.
 func (p *Pool) checkConnsHealth() bool {
 	var destroyed bool
 	totalConns := p.Stat().TotalConns()
 	resources := p.p.AcquireAllIdle()
+	idleConns := int32(len(resources))
 	for _, res := range resources {
 		switch {
-		// We're okay going under minConns if the lifetime is up
+		// Lifetime expiry can take the pool below either minimum.
 		case p.isExpired(res) && totalConns >= p.minConns:
 			p.lifetimeDestroyCount.Add(1)
-			res.Destroy()
-			destroyed = true
-			// Since Destroy is async we manually decrement totalConns.
-			totalConns--
-		case res.IdleDuration() > p.maxConnIdleTime && totalConns > p.minConns:
+		case totalConns > p.minConns && idleConns > p.minIdleConns && res.IdleDuration() > p.maxConnIdleTime:
 			p.idleDestroyCount.Add(1)
-			res.Destroy()
-			destroyed = true
-			// Since Destroy is async we manually decrement totalConns.
-			totalConns--
 		default:
 			res.ReleaseUnused()
+			continue
 		}
+
+		res.Destroy()
+		destroyed = true
+		// Destroy is asynchronous, so track both counts locally.
+		totalConns--
+		idleConns--
 	}
 	return destroyed
 }

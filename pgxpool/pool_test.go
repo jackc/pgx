@@ -853,6 +853,60 @@ func TestPoolBackgroundChecksMaxConnIdleTime(t *testing.T) {
 	assert.EqualValues(t, 1, stats.NewConnsCount())
 }
 
+func TestPoolBackgroundChecksMinIdleConns(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		config, err := pgxpool.ParseConfig("host=127.0.0.1 sslmode=disable")
+		require.NoError(t, err)
+		config.MinIdleConns = 2
+		config.HealthCheckPeriod = time.Second
+		config.MaxConnIdleTime = 2 * time.Second
+		config.MaxConnLifetime = 10 * time.Second
+		config.ConnConfig.DialFunc = func(context.Context, string, string) (net.Conn, error) {
+			client, server := net.Pipe()
+			go func() {
+				defer server.Close()
+				script := pgmock.Script{Steps: append(pgmock.AcceptUnauthenticatedConnRequestSteps(), pgmock.WaitForClose())}
+				_ = script.Run(pgproto3.NewBackend(server, server))
+			}()
+			return client, nil
+		}
+
+		pool, err := pgxpool.NewWithConfig(ctx, config)
+		require.NoError(t, err)
+		defer pool.Close()
+		synctest.Wait()
+
+		// Keep two idle connections even while another is checked out.
+		conn, err := pool.Acquire(ctx)
+		require.NoError(t, err)
+		defer conn.Release()
+		time.Sleep(4 * time.Second)
+		synctest.Wait()
+		stats := pool.Stat()
+		require.EqualValues(t, 2, stats.IdleConns())
+		require.EqualValues(t, 0, stats.MaxIdleDestroyCount())
+		require.EqualValues(t, 3, stats.NewConnsCount())
+
+		// Once all three are idle, only the excess connection should be closed.
+		conn.Release()
+		time.Sleep(4 * time.Second)
+		synctest.Wait()
+		stats = pool.Stat()
+		require.EqualValues(t, 2, stats.IdleConns())
+		require.EqualValues(t, 1, stats.MaxIdleDestroyCount())
+		require.EqualValues(t, 3, stats.NewConnsCount())
+
+		// MaxConnLifetime still rotates the two remaining connections.
+		time.Sleep(5 * time.Second)
+		synctest.Wait()
+		stats = pool.Stat()
+		require.EqualValues(t, 2, stats.IdleConns())
+		require.EqualValues(t, 2, stats.MaxLifetimeDestroyCount())
+		require.EqualValues(t, 5, stats.NewConnsCount())
+	})
+}
+
 func TestPoolBackgroundChecksMinConns(t *testing.T) {
 	t.Parallel()
 
