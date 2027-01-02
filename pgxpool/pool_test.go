@@ -1950,3 +1950,195 @@ func TestNewWithConfigAcceptsMinimumsAboveMaxConns(t *testing.T) {
 	require.NoError(t, err)
 	pool.Close()
 }
+
+// https://github.com/jackc/pgx/issues/2794
+func TestPoolBackgroundChecksMinIdleConns(t *testing.T) {
+	newMockPool := func(t *testing.T, configure func(*pgxpool.Config)) *pgxpool.Pool {
+		t.Helper()
+
+		config, err := pgxpool.ParseConfig("host=127.0.0.1 sslmode=disable")
+		require.NoError(t, err)
+		config.ShouldPing = func(context.Context, pgxpool.ShouldPingParams) bool { return false }
+		config.ConnConfig.DialFunc = func(context.Context, string, string) (net.Conn, error) {
+			client, server := net.Pipe()
+			go func() {
+				defer server.Close()
+				backend := pgproto3.NewBackend(server, server)
+				script := pgmock.Script{Steps: append(pgmock.AcceptUnauthenticatedConnRequestSteps(), pgmock.WaitForClose())}
+				_ = script.Run(backend)
+			}()
+			return client, nil
+		}
+		configure(config)
+
+		pool, err := pgxpool.NewWithConfig(context.Background(), config)
+		require.NoError(t, err)
+		t.Cleanup(pool.Close)
+		return pool
+	}
+
+	t.Run("idle pool preserves MinIdleConns", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			pool := newMockPool(t, func(c *pgxpool.Config) {
+				c.MaxConns = 4
+				c.MinConns = 0
+				c.MinIdleConns = 2
+				c.HealthCheckPeriod = 100 * time.Millisecond
+				c.MaxConnIdleTime = 300 * time.Millisecond
+				c.MaxConnLifetime = 30 * time.Second
+			})
+
+			time.Sleep(time.Second)
+			synctest.Wait()
+
+			stat := pool.Stat()
+			require.EqualValues(t, 0, stat.MaxIdleDestroyCount())
+			require.EqualValues(t, 0, stat.MaxLifetimeDestroyCount())
+			require.EqualValues(t, 2, stat.NewConnsCount())
+			require.EqualValues(t, 2, stat.IdleConns())
+			require.EqualValues(t, 2, stat.TotalConns())
+		})
+	})
+
+	t.Run("active load keeps MinIdleConns and evicts excess idle conns", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			pool := newMockPool(t, func(c *pgxpool.Config) {
+				c.MaxConns = 6
+				c.MinConns = 1
+				c.MinIdleConns = 3
+				c.HealthCheckPeriod = 100 * time.Millisecond
+				c.MaxConnIdleTime = 300 * time.Millisecond
+				c.MaxConnLifetime = 30 * time.Second
+			})
+
+			// Hold 2 active connections and leave 4 idle (total 6).
+			conns := make([]*pgxpool.Conn, 6)
+			for i := range conns {
+				var err error
+				conns[i], err = pool.Acquire(context.Background())
+				require.NoError(t, err)
+			}
+			defer conns[0].Release()
+			defer conns[1].Release()
+			for _, c := range conns[2:] {
+				c.Release()
+			}
+			synctest.Wait()
+
+			time.Sleep(time.Second)
+			synctest.Wait()
+
+			stat := pool.Stat()
+			require.EqualValues(t, 1, stat.MaxIdleDestroyCount())
+			require.EqualValues(t, 0, stat.MaxLifetimeDestroyCount())
+			require.EqualValues(t, 6, stat.NewConnsCount())
+			require.EqualValues(t, 2, stat.AcquiredConns())
+			require.EqualValues(t, 3, stat.IdleConns())
+			require.EqualValues(t, 5, stat.TotalConns())
+		})
+	})
+
+	t.Run("MinConns still prevents idle eviction when above MinIdleConns", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			pool := newMockPool(t, func(c *pgxpool.Config) {
+				c.MaxConns = 6
+				c.MinConns = 5
+				c.MinIdleConns = 2
+				c.HealthCheckPeriod = 100 * time.Millisecond
+				c.MaxConnIdleTime = 300 * time.Millisecond
+				c.MaxConnLifetime = 30 * time.Second
+			})
+			synctest.Wait()
+
+			// Hold 1 active connection and leave 4 idle (total 5 == MinConns).
+			c, err := pool.Acquire(context.Background())
+			require.NoError(t, err)
+			defer c.Release()
+
+			time.Sleep(time.Second)
+			synctest.Wait()
+
+			stat := pool.Stat()
+			require.EqualValues(t, 0, stat.MaxIdleDestroyCount())
+			require.EqualValues(t, 5, stat.NewConnsCount())
+			require.EqualValues(t, 1, stat.AcquiredConns())
+			require.EqualValues(t, 4, stat.IdleConns())
+			require.EqualValues(t, 5, stat.TotalConns())
+		})
+	})
+
+	t.Run("MaxConnLifetime still evicts at MinIdleConns", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			pool := newMockPool(t, func(c *pgxpool.Config) {
+				c.MaxConns = 4
+				c.MinConns = 0
+				c.MinIdleConns = 2
+				c.HealthCheckPeriod = 100 * time.Millisecond
+				c.MaxConnIdleTime = 300 * time.Millisecond
+				c.MaxConnLifetime = time.Second
+			})
+
+			time.Sleep(600 * time.Millisecond)
+			synctest.Wait()
+			stat := pool.Stat()
+			require.EqualValues(t, 0, stat.MaxIdleDestroyCount())
+			require.EqualValues(t, 0, stat.MaxLifetimeDestroyCount())
+			require.EqualValues(t, 2, stat.IdleConns())
+
+			time.Sleep(1100 * time.Millisecond)
+			synctest.Wait()
+			stat = pool.Stat()
+			require.EqualValues(t, 0, stat.MaxIdleDestroyCount())
+			require.EqualValues(t, 2, stat.MaxLifetimeDestroyCount())
+			require.EqualValues(t, 4, stat.NewConnsCount())
+			require.EqualValues(t, 2, stat.IdleConns())
+		})
+	})
+
+	t.Run("MaxConnLifetime eviction prevents idle over-eviction below MinIdleConns", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			pool := newMockPool(t, func(c *pgxpool.Config) {
+				c.MaxConns = 4
+				c.MinConns = 0
+				c.MinIdleConns = 2
+				c.HealthCheckPeriod = 11 * time.Second
+				c.MaxConnIdleTime = 4 * time.Second
+				c.MaxConnLifetime = 10 * time.Second
+			})
+			synctest.Wait()
+
+			// Acquire the 2 initial connections created at t=0 (maxAge=10s).
+			c1, err := pool.Acquire(context.Background())
+			require.NoError(t, err)
+			c2, err := pool.Acquire(context.Background())
+			require.NoError(t, err)
+
+			// At t=5s, create 2 newer connections (maxAge=15s), destroy c2, and release c1, c3, c4.
+			time.Sleep(5 * time.Second)
+			c3, err := pool.Acquire(context.Background())
+			require.NoError(t, err)
+			c4, err := pool.Acquire(context.Background())
+			require.NoError(t, err)
+
+			require.NoError(t, c2.Conn().Close(context.Background()))
+			c2.Release()
+			c1.Release()
+			c3.Release()
+			c4.Release()
+			synctest.Wait()
+
+			// Wait past the t=11s health check (and its 500ms follow-up loop).
+			// All 3 idle connections exceed MaxConnIdleTime, and c1 exceeds MaxConnLifetime.
+			// Evicting c1 leaves 2 idle connections (== MinIdleConns), so c3 and c4 must not be evicted.
+			time.Sleep(7 * time.Second)
+			synctest.Wait()
+
+			stat := pool.Stat()
+			require.EqualValues(t, 1, stat.MaxLifetimeDestroyCount())
+			require.EqualValues(t, 0, stat.MaxIdleDestroyCount())
+			require.EqualValues(t, 4, stat.NewConnsCount())
+			require.EqualValues(t, 2, stat.IdleConns())
+			require.EqualValues(t, 2, stat.TotalConns())
+		})
+	})
+}
